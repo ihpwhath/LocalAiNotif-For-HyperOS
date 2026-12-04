@@ -175,6 +175,5 @@ jobs:
           prerelease: true
           make_latest: false
           files: |
-            dist/LocalAiNotif-v2.2.1.apk
-            dist/LocalAiNotif-v2.2.1-debug.apk
+            dist/*.apk
             dist/SHA256SUMS.txt
