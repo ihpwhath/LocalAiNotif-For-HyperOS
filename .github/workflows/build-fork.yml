@@ -6,6 +6,9 @@ on:
       - feat/online-api
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 env:
   MNN_COMMIT: b0239771b07b317a258fbc384683bbd540741406
   ANDROID_PLATFORM: android-36
@@ -163,3 +166,20 @@ jobs:
             dist/*.apk
             dist/SHA256SUMS.txt
           retention-days: 30
+
+      - name: Publish public pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="online-api-latest"
+          gh release delete "$TAG" --repo "${{ github.repository }}" --yes --cleanup-tag || true
+          gh release create "$TAG" \
+            dist/LocalAiNotif-v2.2.1.apk \
+            dist/LocalAiNotif-v2.2.1-debug.apk \
+            dist/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --prerelease \
+            --title "LocalAiNotif Online API (CI Build)" \
+            --notes "自动构建产物（含兼容 OpenAI 在线 API 支持）。"
