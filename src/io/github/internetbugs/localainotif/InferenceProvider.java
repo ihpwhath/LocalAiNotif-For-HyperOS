@@ -221,11 +221,16 @@ public final class InferenceProvider extends ContentProvider {
                     Config.KEY_ALWAYS_LOAD_MODEL, Config.DEFAULT_ALWAYS_LOAD_MODEL);
             String backend = Config.sanitizeInferenceEngine(prefs.getString(
                     Config.KEY_INFERENCE_ENGINE, Config.DEFAULT_INFERENCE_ENGINE));
-            if (mMiMoBroker != null) mMiMoBroker.configure(Config.isMimoBackend(backend), false);
-            if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
-                wakeMiMoWorker();
-            } else if (mAlwaysLoadModel) {
-                schedulePreloadAsync();
+            boolean onlineApiActive = isOnlineApiActive(prefs);
+            if (mMiMoBroker != null) {
+                mMiMoBroker.configure(!onlineApiActive && Config.isMimoBackend(backend), false);
+            }
+            if (!onlineApiActive) {
+                if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
+                    wakeMiMoWorker();
+                } else if (mAlwaysLoadModel) {
+                    schedulePreloadAsync();
+                }
             }
         }
         return true;
@@ -233,7 +238,8 @@ public final class InferenceProvider extends ContentProvider {
 
     static void triggerPreloadIfEnabled() {
         InferenceProvider instance = sInstance;
-        if (instance != null && instance.isAlwaysLoadEnabled()
+        if (instance != null && !instance.isOnlineApiActive()
+                && instance.isAlwaysLoadEnabled()
                 && Config.INFERENCE_BACKEND_MNN.equals(instance.readInferenceEngine())) {
             instance.schedulePreloadAsync();
         }
@@ -318,12 +324,23 @@ public final class InferenceProvider extends ContentProvider {
         Context context = getContext();
         SharedPreferences prefs = context.getSharedPreferences(
                 Config.PREFS_NAME, Context.MODE_PRIVATE);
+        boolean onlineApiEnabled = prefs.getBoolean(
+                Config.KEY_ONLINE_API_ENABLED, Config.DEFAULT_ONLINE_API_ENABLED);
+        String onlineApiUrl = Config.sanitizeOnlineApiUrl(prefs.getString(
+                Config.KEY_ONLINE_API_URL, Config.DEFAULT_ONLINE_API_URL));
+        String onlineApiKey = safe(prefs.getString(
+                Config.KEY_ONLINE_API_KEY, Config.DEFAULT_ONLINE_API_KEY));
+        String onlineApiModel = Config.sanitizeOnlineApiModel(prefs.getString(
+                Config.KEY_ONLINE_API_MODEL, Config.DEFAULT_ONLINE_API_MODEL));
+        boolean onlineApiActive = Config.isOnlineApiActive(onlineApiEnabled, onlineApiKey);
+
         String backend = Config.sanitizeInferenceEngine(prefs.getString(
                 Config.KEY_INFERENCE_ENGINE, Config.DEFAULT_INFERENCE_ENGINE));
-        boolean mimoBackend = Config.INFERENCE_BACKEND_MIMO.equals(backend);
-        // The notification controller uses the value as a cache identity. In MiMo mode it is
-        // intentionally not a filesystem path; no MNN directories are opened or probed.
-        String modelPath = mimoBackend ? Config.INFERENCE_BACKEND_MIMO : readConfiguredModelPath();
+        boolean mimoBackend = !onlineApiActive && Config.INFERENCE_BACKEND_MIMO.equals(backend);
+        // The notification controller uses the value as a cache identity. In MiMo / Online API mode
+        // it is intentionally not a filesystem path; no MNN directories are opened or probed.
+        String modelPath = onlineApiActive ? ("online_api:" + onlineApiModel)
+                : (mimoBackend ? Config.INFERENCE_BACKEND_MIMO : readConfiguredModelPath());
         boolean alwaysLoad = prefs.getBoolean(
                 Config.KEY_ALWAYS_LOAD_MODEL, Config.DEFAULT_ALWAYS_LOAD_MODEL);
         mAlwaysLoadModel = alwaysLoad;
@@ -368,9 +385,14 @@ public final class InferenceProvider extends ContentProvider {
         String preferredBackend = Config.sanitizeInferenceBackend(
                 prefs.getString(Config.KEY_INFERENCE_BACKEND, Config.DEFAULT_INFERENCE_BACKEND));
         out.putString(Config.KEY_INFERENCE_BACKEND, preferredBackend);
-        int hexArch = mimoBackend ? 0 : LlmEngine.detectHexagonArch(context);
+        out.putBoolean(Config.KEY_ONLINE_API_ENABLED, onlineApiEnabled);
+        out.putString(Config.KEY_ONLINE_API_URL, onlineApiUrl);
+        out.putString(Config.KEY_ONLINE_API_KEY, onlineApiKey);
+        out.putString(Config.KEY_ONLINE_API_MODEL, onlineApiModel);
+        int hexArch = (onlineApiActive || mimoBackend) ? 0 : LlmEngine.detectHexagonArch(context);
         out.putInt(Config.KEY_HEXAGON_ARCH, hexArch);
-        out.putBoolean(Config.KEY_HEXAGON_SUPPORTED, !mimoBackend && LlmEngine.hasHexagonSkel(context, hexArch));
+        out.putBoolean(Config.KEY_HEXAGON_SUPPORTED,
+                !onlineApiActive && !mimoBackend && LlmEngine.hasHexagonSkel(context, hexArch));
         out.putBoolean(Config.KEY_SHOW_IN_SYSTEM_SETTINGS, prefs.getBoolean(
                 Config.KEY_SHOW_IN_SYSTEM_SETTINGS, Config.DEFAULT_SHOW_IN_SYSTEM_SETTINGS));
         out.putString(Config.KEY_GLOW_STYLE, Config.sanitizeGlowStyle(
@@ -382,26 +404,29 @@ public final class InferenceProvider extends ContentProvider {
         if (mimoBackend && mMiMoBroker != null && MiMoProtocol.DISCONNECTED.equals(mimoStatus)) {
             wakeMiMoWorker();
         }
-        out.putBoolean(Config.KEY_MODEL_READY, mimoBackend
-                ? mimoReady : ModelCatalog.isModelDirValid(new File(modelPath)));
+        out.putBoolean(Config.KEY_MODEL_READY, onlineApiActive ? true
+                : (mimoBackend ? mimoReady : ModelCatalog.isModelDirValid(new File(modelPath))));
         out.putBoolean(Config.KEY_SYSTEM_HOOK_ACTIVE, mLastSystemServerContactMs > 0L);
         out.putInt(Config.KEY_SYSTEM_HOOK_VERSION_CODE, mSystemHookVersionCode);
         out.putString(Config.KEY_SYSTEM_HOOK_FRAMEWORK, mSystemHookFramework);
         String activeBackend;
         boolean autoTargetsHexagon = true;
         synchronized (mStateLock) {
-            boolean loaded = mEngine != null && mEngine.isOpen();
-            activeBackend = loaded ? mEngine.activeBackend() : "";
+            boolean loaded = !onlineApiActive && mEngine != null && mEngine.isOpen();
+            activeBackend = onlineApiActive ? ("online_api:" + onlineApiModel)
+                    : (loaded ? mEngine.activeBackend() : "");
             if (loaded) {
                 autoTargetsHexagon = mEngine.autoTargetsHexagon();
             }
             out.putBoolean(Config.KEY_ENGINE_LOADED,
-                    mimoBackend ? mimoReady : mEngine != null && mEngine.isOpen());
-            out.putBoolean(Config.KEY_ENGINE_LOADING, !mimoBackend && mEngineLoading);
+                    onlineApiActive ? true : (mimoBackend ? mimoReady : loaded));
+            out.putBoolean(Config.KEY_ENGINE_LOADING,
+                    !onlineApiActive && !mimoBackend && mEngineLoading);
         }
         out.putString(Config.KEY_ACTIVE_BACKEND, activeBackend);
         out.putString(Config.KEY_BACKEND_FALLBACK_REASON,
-                mimoBackend ? "" : LlmEngine.resolveFallbackReason(context, preferredBackend, activeBackend, autoTargetsHexagon));
+                (onlineApiActive || mimoBackend) ? ""
+                        : LlmEngine.resolveFallbackReason(context, preferredBackend, activeBackend, autoTargetsHexagon));
         return out;
     }
 
@@ -417,6 +442,7 @@ public final class InferenceProvider extends ContentProvider {
         boolean notifySystem = false;
         boolean alwaysLoadChanged = false;
         boolean newAlwaysLoad = mAlwaysLoadModel;
+        boolean prevOnlineActive = isOnlineApiActive(prefs);
         String currentBackend = Config.sanitizeInferenceEngine(prefs.getString(
                 Config.KEY_INFERENCE_ENGINE, Config.DEFAULT_INFERENCE_ENGINE));
         String newBackend = currentBackend;
@@ -558,6 +584,30 @@ public final class InferenceProvider extends ContentProvider {
             editor.putString(Config.KEY_GLOW_STYLE, newGlowStyle);
             changed = true;
         }
+        if (input.containsKey(Config.KEY_ONLINE_API_ENABLED)) {
+            editor.putBoolean(Config.KEY_ONLINE_API_ENABLED,
+                    input.getBoolean(Config.KEY_ONLINE_API_ENABLED));
+            changed = true;
+            notifySystem = true;
+        }
+        if (input.containsKey(Config.KEY_ONLINE_API_URL)) {
+            editor.putString(Config.KEY_ONLINE_API_URL,
+                    Config.sanitizeOnlineApiUrl(input.getString(Config.KEY_ONLINE_API_URL)));
+            changed = true;
+            notifySystem = true;
+        }
+        if (input.containsKey(Config.KEY_ONLINE_API_KEY)) {
+            editor.putString(Config.KEY_ONLINE_API_KEY,
+                    safe(input.getString(Config.KEY_ONLINE_API_KEY)));
+            changed = true;
+            notifySystem = true;
+        }
+        if (input.containsKey(Config.KEY_ONLINE_API_MODEL)) {
+            editor.putString(Config.KEY_ONLINE_API_MODEL,
+                    Config.sanitizeOnlineApiModel(input.getString(Config.KEY_ONLINE_API_MODEL)));
+            changed = true;
+            notifySystem = true;
+        }
 
         if (!changed) {
             return error("no recognized settings");
@@ -585,8 +635,15 @@ public final class InferenceProvider extends ContentProvider {
         if (alwaysLoadChanged) {
             mAlwaysLoadModel = newAlwaysLoad;
         }
-        if (Config.INFERENCE_BACKEND_MNN.equals(newBackend)) {
-            if (newAlwaysLoad && (alwaysLoadChanged || backendChanged)) {
+        boolean newOnlineActive = isOnlineApiActive(prefs);
+        if (newOnlineActive) {
+            if (!prevOnlineActive) {
+                requestImmediateUnloadAsync();
+            } else {
+                notifyEngineStateChanged();
+            }
+        } else if (Config.INFERENCE_BACKEND_MNN.equals(newBackend)) {
+            if (newAlwaysLoad && (alwaysLoadChanged || backendChanged || prevOnlineActive)) {
                 synchronized (mStateLock) {
                     cancelIdleUnloadLocked();
                     mPendingUnload = false;
@@ -865,6 +922,8 @@ public final class InferenceProvider extends ContentProvider {
                 .append('\n');
         sb.append("always_load_model=").append(cfg.getBoolean(Config.KEY_ALWAYS_LOAD_MODEL))
                 .append(", inference_backend=").append(cfg.getString(Config.KEY_INFERENCE_ENGINE, ""))
+                .append(", online_api_enabled=").append(cfg.getBoolean(Config.KEY_ONLINE_API_ENABLED))
+                .append(", online_api_model=").append(cfg.getString(Config.KEY_ONLINE_API_MODEL, ""))
                 .append(", fallback_reason=").append(cfg.getString(Config.KEY_BACKEND_FALLBACK_REASON, ""))
                 .append('\n');
         sb.append("glow_style=").append(cfg.getString(Config.KEY_GLOW_STYLE, ""))
@@ -1035,7 +1094,7 @@ public final class InferenceProvider extends ContentProvider {
     }
 
     private Bundle restartingIfWedged(String stage) {
-        if (!isMnnBackend() || !LlmEngine.isNativeWedged()) return null;
+        if (isOnlineApiActive() || !isMnnBackend() || !LlmEngine.isNativeWedged()) return null;
         synchronized (mStateLock) {
             cancelNpuUpgradeLocked();
             mEngine = null;
@@ -1102,8 +1161,43 @@ public final class InferenceProvider extends ContentProvider {
         }
     }
 
+    private boolean isOnlineApiActive() {
+        Context context = getContext();
+        if (context == null) return false;
+        SharedPreferences prefs = context.getSharedPreferences(
+                Config.PREFS_NAME, Context.MODE_PRIVATE);
+        return isOnlineApiActive(prefs);
+    }
+
+    private static boolean isOnlineApiActive(SharedPreferences prefs) {
+        if (prefs == null) return false;
+        boolean enabled = prefs.getBoolean(
+                Config.KEY_ONLINE_API_ENABLED, Config.DEFAULT_ONLINE_API_ENABLED);
+        String apiKey = prefs.getString(
+                Config.KEY_ONLINE_API_KEY, Config.DEFAULT_ONLINE_API_KEY);
+        return Config.isOnlineApiActive(enabled, apiKey);
+    }
+
+    private TextGenerator createOnlineApiGenerator(double temperature) {
+        Context context = getContext();
+        if (context == null) return null;
+        SharedPreferences prefs = context.getSharedPreferences(
+                Config.PREFS_NAME, Context.MODE_PRIVATE);
+        if (!isOnlineApiActive(prefs)) return null;
+        String url = Config.sanitizeOnlineApiUrl(prefs.getString(
+                Config.KEY_ONLINE_API_URL, Config.DEFAULT_ONLINE_API_URL));
+        String apiKey = safe(prefs.getString(
+                Config.KEY_ONLINE_API_KEY, Config.DEFAULT_ONLINE_API_KEY));
+        String model = Config.sanitizeOnlineApiModel(prefs.getString(
+                Config.KEY_ONLINE_API_MODEL, Config.DEFAULT_ONLINE_API_MODEL));
+        return new OnlineApiGenerator(url, apiKey, model, temperature);
+    }
+
     private TextGenerator generatorFor(String backend, String requestId, double temperature,
             GenerationBudget budget) {
+        if (isOnlineApiActive()) {
+            return createOnlineApiGenerator(temperature);
+        }
         if (Config.INFERENCE_BACKEND_MIMO.equals(backend)) {
             MiMoBroker broker = mMiMoBroker;
             if (broker == null) return null;
@@ -1152,9 +1246,15 @@ public final class InferenceProvider extends ContentProvider {
             restarting = restartingIfWedged("recap_load");
             if (restarting != null) return restarting;
             if (firstGenerator == null) return error("model unavailable");
-            String recap = finalizeRecap(firstGenerator.generate(RECAP_SYSTEM_PROMPT,
-                    source + "\n只写一至两句，总长不超过28个汉字或12个英文词。"
-                            + "删掉客套话，使用最短的措辞。" + NO_THINK, 128), title, body);
+            String firstRaw = "";
+            try {
+                firstRaw = firstGenerator.generate(RECAP_SYSTEM_PROMPT,
+                        source + "\n只写一至两句，总长不超过28个汉字或12个英文词。"
+                                + "删掉客套话，使用最短的措辞。" + NO_THINK, 128);
+            } catch (Throwable t) {
+                DiagnosticLog.e(TAG, "Recap generation failed: " + t.getMessage());
+            }
+            String recap = finalizeRecap(firstRaw, title, body);
             restarting = restartingIfWedged("recap_gen");
             if (restarting != null) return restarting;
             if (recap.isEmpty() || displayUnits(recap) > RECAP_MAX_BODY_UNITS) {
@@ -1162,15 +1262,21 @@ public final class InferenceProvider extends ContentProvider {
                         backend, base + "-recap-2", MIMO_RECAP_TEMPERATURE, budget);
                 restarting = restartingIfWedged("recap_retry_load");
                 if (restarting != null) return restarting;
-                boolean useMiMo = Config.INFERENCE_BACKEND_MIMO.equals(backend);
+                boolean useMiMo = !isOnlineApiActive() && Config.INFERENCE_BACKEND_MIMO.equals(backend);
                 String retryInstruction = useMiMo
                         ? "一句话写出最新安排、必须采取的行动或最重要的两项事实。"
                                 + "不得逐项罗列全部内容，中文严格最多24字，英文最多10词。"
                         : "一句话写出最新安排和必须采取的行动。中文最多26字，英文最多10词。";
-                String shorter = retryGenerator == null ? "" : finalizeRecap(
-                        retryGenerator.generate(RECAP_SYSTEM_PROMPT,
-                                source + "\n" + retryInstruction + NO_THINK, useMiMo ? 80 : 96),
-                        title, body);
+                String retryRaw = "";
+                if (retryGenerator != null) {
+                    try {
+                        retryRaw = retryGenerator.generate(RECAP_SYSTEM_PROMPT,
+                                source + "\n" + retryInstruction + NO_THINK, useMiMo ? 80 : 96);
+                    } catch (Throwable t) {
+                        DiagnosticLog.e(TAG, "Recap retry generation failed: " + t.getMessage());
+                    }
+                }
+                String shorter = retryRaw.isEmpty() ? "" : finalizeRecap(retryRaw, title, body);
                 restarting = restartingIfWedged("recap_retry");
                 if (restarting != null) return restarting;
                 if (!shorter.isEmpty() && displayUnits(shorter) <= RECAP_MAX_BODY_UNITS) {
@@ -1245,7 +1351,7 @@ public final class InferenceProvider extends ContentProvider {
                             generated = generateSingle(
                                     generator, app, titles.get(i), messages.get(i));
                         } catch (Throwable t) {
-                            DiagnosticLog.e(TAG, "Single summary generation failed");
+                            DiagnosticLog.e(TAG, "Single summary generation failed: " + t.getMessage());
                         }
                     }
                     restarting = restartingIfWedged("summarize_single");
@@ -1267,7 +1373,7 @@ public final class InferenceProvider extends ContentProvider {
                         generatedGroup = generateGroup(
                                 generator, app, total, distinctTitles, messages, titles);
                     } catch (Throwable t) {
-                        DiagnosticLog.e(TAG, "Group summary generation failed");
+                        DiagnosticLog.e(TAG, "Group summary generation failed: " + t.getMessage());
                     }
                 }
                 restarting = restartingIfWedged("summarize_group");
@@ -1341,7 +1447,7 @@ public final class InferenceProvider extends ContentProvider {
     }
 
     private void endInference() {
-        boolean mnnBackend = isMnnBackend();
+        boolean mnnBackend = !isOnlineApiActive() && isMnnBackend();
         LlmEngine toClose = null;
         boolean notifyBackendDemoted = false;
         synchronized (mStateLock) {
