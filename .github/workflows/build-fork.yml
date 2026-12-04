@@ -1,0 +1,165 @@
+name: Build Fork APK
+
+on:
+  push:
+    branches:
+      - feat/online-api
+  workflow_dispatch:
+
+env:
+  MNN_COMMIT: b0239771b07b317a258fbc384683bbd540741406
+  ANDROID_PLATFORM: android-36
+  BUILD_TOOLS_VERSION: 35.0.0
+  NDK_VERSION: 28.2.13676358
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK platform, build-tools, and NDK
+        id: sdk
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/bin/sdkmanager" \
+            "$(command -v sdkmanager || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+
+          NEEDED=()
+          [ -f "$SDK_ROOT/platforms/${ANDROID_PLATFORM}/android.jar" ] || NEEDED+=("platforms;${ANDROID_PLATFORM}")
+          [ -x "$SDK_ROOT/build-tools/${BUILD_TOOLS_VERSION}/aapt2" ] || NEEDED+=("build-tools;${BUILD_TOOLS_VERSION}")
+          [ -d "$SDK_ROOT/ndk/${NDK_VERSION}" ] || NEEDED+=("ndk;${NDK_VERSION}")
+
+          if [ "${#NEEDED[@]}" -gt 0 ]; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "${NEEDED[@]}"
+          fi
+
+          {
+            echo "sdk_root=${SDK_ROOT}"
+            echo "ndk_dir=${SDK_ROOT}/ndk/${NDK_VERSION}"
+            echo "build_tools=${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout MNN at pinned commit
+        run: |
+          set -euo pipefail
+          MNN_DIR="${RUNNER_TEMP}/MNN"
+          rm -rf "$MNN_DIR"
+          mkdir -p "$MNN_DIR"
+          git -C "$MNN_DIR" init -q
+          git -C "$MNN_DIR" fetch --depth 1 https://github.com/alibaba/MNN.git "${MNN_COMMIT}"
+          git -C "$MNN_DIR" checkout -q FETCH_HEAD
+
+      - name: Cache built libMNN.so
+        id: mnn_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/MNN/project/android/build_local/libMNN.so
+          key: mnn-${{ env.MNN_COMMIT }}-${{ env.NDK_VERSION }}-hexagon-vulkan-buffer-${{ hashFiles('jni/MnnHexagon.cmake', 'jni/Hexagon*.cpp', 'jni/Hexagon*.hpp', 'jni/Hexagon*.patch') }}
+
+      - name: Build libMNN.so (arm64-v8a) on cache miss
+        if: steps.mnn_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          MNN_DIR="${RUNNER_TEMP}/MNN"
+          BUILD_DIR="$MNN_DIR/project/android/build_local"
+          mkdir -p "$BUILD_DIR"
+          cmake -S "$MNN_DIR" -B "$BUILD_DIR" \
+            -DCMAKE_PROJECT_INCLUDE="$GITHUB_WORKSPACE/jni/MnnHexagon.cmake" \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.sdk.outputs.ndk_dir }}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_NATIVE_API_LEVEL=android-24 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
+            -DMNN_BUILD_FOR_ANDROID_COMMAND=ON \
+            -DMNN_SEP_BUILD=OFF \
+            -DMNN_BUILD_SHARED_LIBS=ON \
+            -DMNN_USE_LOGCAT=ON \
+            -DMNN_ARM82=ON \
+            -DMNN_LOW_MEMORY=ON \
+            -DMNN_CPU_WEIGHT_DEQUANT_GEMM=ON \
+            -DMNN_SUPPORT_TRANSFORMER_FUSE=ON \
+            -DMNN_BUILD_LLM=ON \
+            -DMNN_HEXAGON=ON \
+            -DMNN_HEXAGON_APP_POWER_HOLD=ON \
+            -DMNN_OPENCL=OFF -DMNN_VULKAN=ON -DMNN_VULKAN_IMAGE=OFF -DMNN_USE_SYSTEM_LIB=OFF \
+            -DMNN_OPENMP=OFF \
+            -DMNN_USE_THREAD_POOL=ON \
+            -DMNN_KLEIDIAI=OFF \
+            -DMNN_KLEIDIAI_DEFAULT_ON=OFF \
+            -DMNN_BUILD_DEMO=OFF \
+            -DMNN_LLM_BUILD_DEMO=OFF \
+            -DMNN_BUILD_TEST=OFF \
+            -DMNN_BUILD_BENCHMARK=OFF \
+            -DMNN_BUILD_CONVERTER=OFF
+          cmake --build "$BUILD_DIR" --target MNN -j"$(nproc)"
+
+      - name: Prepare ephemeral CI signing config
+        id: signing
+        run: |
+          set -euo pipefail
+          SDIR="${RUNNER_TEMP}/signing"
+          mkdir -p "$SDIR"
+          keytool -genkeypair -v \
+            -keystore "$SDIR/fork-ci.p12" \
+            -storetype PKCS12 \
+            -storepass android \
+            -keypass android \
+            -alias forkci \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=ForkCI, O=LocalAiNotif"
+          cat > "$SDIR/signing-backup.json" << 'EOF'
+          {
+            "keystore": "fork-ci.p12",
+            "store_password": "android",
+            "key_alias": "forkci",
+            "key_password": "android"
+          }
+          EOF
+          echo "config_path=$SDIR/signing-backup.json" >> "$GITHUB_OUTPUT"
+
+      - name: Build and sign APK
+        env:
+          ANDROID_SDK_ROOT: ${{ steps.sdk.outputs.sdk_root }}
+          NDK_DIR: ${{ steps.sdk.outputs.ndk_dir }}
+          MNN_DIR: ${{ runner.temp }}/MNN
+          MNN_LIB: ${{ runner.temp }}/MNN/project/android/build_local/libMNN.so
+          SIGNING_CONFIG: ${{ steps.signing.outputs.config_path }}
+        run: |
+          set -euo pipefail
+          chmod +x build.sh
+          BUILD_TYPE=release bash build.sh
+          BUILD_TYPE=debug bash build.sh
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+
+      - name: Upload built APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAiNotif-online-api-apk
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+          retention-days: 30
