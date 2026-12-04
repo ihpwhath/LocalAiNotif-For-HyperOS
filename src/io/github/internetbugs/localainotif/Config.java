@@ -23,6 +23,14 @@ public final class Config {
     public static final String INFERENCE_BACKEND_MIMO = "mimo";
     public static final String INFERENCE_BACKEND_MNN = "mnn";
     public static final String DEFAULT_INFERENCE_ENGINE = INFERENCE_BACKEND_MNN;
+    public static final String KEY_ONLINE_API_ENABLED = "online_api_enabled";
+    public static final boolean DEFAULT_ONLINE_API_ENABLED = false;
+    public static final String KEY_ONLINE_API_URL = "online_api_url";
+    public static final String DEFAULT_ONLINE_API_URL = "https://api.deepseek.com/v1/chat/completions";
+    public static final String KEY_ONLINE_API_KEY = "online_api_key";
+    public static final String DEFAULT_ONLINE_API_KEY = "";
+    public static final String KEY_ONLINE_API_MODEL = "online_api_model";
+    public static final String DEFAULT_ONLINE_API_MODEL = "deepseek-chat";
     public static final String KEY_CLASSIFY_ENABLED = "classify_enabled";
     public static final boolean DEFAULT_CLASSIFY_ENABLED = true;
     public static final String KEY_PRIORITY_ENABLED = "priority_enabled";
@@ -85,8 +93,8 @@ public final class Config {
     public static final String ACTION_GLOW_STYLE_CHANGED = "io.github.internetbugs.localainotif.GLOW_STYLE_CHANGED";
     public static final String EXTRA_FROM_SYSTEM_SETTINGS = "localai_from_system_settings";
     public static final String LAUNCHER_ALIAS_CLASS = "io.github.internetbugs.localainotif.MainActivityLauncher";
-    static final int MODULE_VERSION_CODE = 30;
-    static final String MODULE_VERSION_NAME = "2.3.0";
+    static final int MODULE_VERSION_CODE = 29;
+    static final String MODULE_VERSION_NAME = "2.2.1";
     static final String KEY_MODEL_READY = "model_ready";
     static final String KEY_ENGINE_LOADED = "engine_loaded";
     static final String KEY_ENGINE_LOADING = "engine_loading";
@@ -204,6 +212,30 @@ public final class Config {
             case BACKEND_CPU -> "CPU";
             default -> activeBackend;
         };
+    }
+
+    static String sanitizeOnlineApiUrl(String raw) {
+        if (raw == null) return DEFAULT_ONLINE_API_URL;
+        String trimmed = raw.trim();
+        return trimmed.isEmpty() ? DEFAULT_ONLINE_API_URL : trimmed;
+    }
+
+    static String sanitizeOnlineApiModel(String raw) {
+        if (raw == null) return DEFAULT_ONLINE_API_MODEL;
+        String trimmed = raw.trim();
+        return trimmed.isEmpty() ? DEFAULT_ONLINE_API_MODEL : trimmed;
+    }
+
+    static boolean isOnlineApiActive(boolean enabled, String apiKey) {
+        return enabled && apiKey != null && !apiKey.trim().isEmpty();
+    }
+
+    static String maskApiKey(String apiKey) {
+        if (apiKey == null) return "未设置";
+        String trimmed = apiKey.trim();
+        if (trimmed.isEmpty()) return "未设置";
+        if (trimmed.length() <= 8) return "****";
+        return trimmed.substring(0, 4) + "****" + trimmed.substring(trimmed.length() - 4);
     }
 
     private Config() {}
