@@ -93,8 +93,8 @@ public final class Config {
     public static final String ACTION_GLOW_STYLE_CHANGED = "io.github.internetbugs.localainotif.GLOW_STYLE_CHANGED";
     public static final String EXTRA_FROM_SYSTEM_SETTINGS = "localai_from_system_settings";
     public static final String LAUNCHER_ALIAS_CLASS = "io.github.internetbugs.localainotif.MainActivityLauncher";
-    static final int MODULE_VERSION_CODE = 29;
-    static final String MODULE_VERSION_NAME = "2.2.1";
+    static final int MODULE_VERSION_CODE = 31;
+    static final String MODULE_VERSION_NAME = "2.3.1";
     static final String KEY_MODEL_READY = "model_ready";
     static final String KEY_ENGINE_LOADED = "engine_loaded";
     static final String KEY_ENGINE_LOADING = "engine_loading";
@@ -216,8 +216,23 @@ public final class Config {
 
     static String sanitizeOnlineApiUrl(String raw) {
         if (raw == null) return DEFAULT_ONLINE_API_URL;
-        String trimmed = raw.trim();
-        return trimmed.isEmpty() ? DEFAULT_ONLINE_API_URL : trimmed;
+        String firstLine = "";
+        for (String line : raw.split("[\r\n]+")) {
+            String t = line.trim();
+            if (!t.isEmpty()) {
+                firstLine = t;
+                break;
+            }
+        }
+        if (firstLine.isEmpty()) return DEFAULT_ONLINE_API_URL;
+        String cleaned = firstLine.replaceAll("\\s+", "");
+        if (cleaned.endsWith("/v1/")) {
+            return cleaned + "chat/completions";
+        }
+        if (cleaned.endsWith("/v1")) {
+            return cleaned + "/chat/completions";
+        }
+        return cleaned;
     }
 
     static String sanitizeOnlineApiModel(String raw) {
