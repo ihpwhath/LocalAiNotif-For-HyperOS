@@ -755,7 +755,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                 this,
                 mPalette,
                 "API 地址 (Endpoint)",
-                "请输入兼容 OpenAI /v1/chat/completions 格式的完整请求地址",
+                "请输入兼容 OpenAI 的接口地址（支持 /v1 自动补全 /chat/completions）",
                 Config.DEFAULT_ONLINE_API_URL,
                 mOnlineApiUrl,
                 false,
