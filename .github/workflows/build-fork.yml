@@ -120,28 +120,34 @@ jobs:
             -DMNN_BUILD_CONVERTER=OFF
           cmake --build "$BUILD_DIR" --target MNN -j"$(nproc)"
 
-      - name: Prepare ephemeral CI signing config
+      - name: Prepare fixed CI signing config
         id: signing
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           SDIR="${RUNNER_TEMP}/signing"
           mkdir -p "$SDIR"
-          keytool -genkeypair -v \
-            -keystore "$SDIR/fork-ci.p12" \
-            -storetype PKCS12 \
-            -storepass android \
-            -keypass android \
-            -alias forkci \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=ForkCI, O=LocalAiNotif"
-          cat > "$SDIR/signing-backup.json" << 'EOF'
-          {
-            "keystore": "fork-ci.p12",
-            "store_password": "android",
-            "key_alias": "forkci",
-            "key_password": "android"
+          if [ -z "${SIGNING_KEYSTORE_BASE64}" ] || [ -z "${SIGNING_STORE_PASSWORD}" ] || [ -z "${SIGNING_KEY_ALIAS}" ] || [ -z "${SIGNING_KEY_PASSWORD}" ]; then
+            echo "::error::Missing required signing secrets"
+            exit 1
+          fi
+          printf '%s' "${SIGNING_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "$SDIR/fork-release.p12"
+          python3 - << 'PY'
+          import json, os
+          sdir = os.path.join(os.environ["RUNNER_TEMP"], "signing")
+          cfg = {
+              "keystore": "fork-release.p12",
+              "store_password": os.environ["SIGNING_STORE_PASSWORD"],
+              "key_alias": os.environ["SIGNING_KEY_ALIAS"],
+              "key_password": os.environ["SIGNING_KEY_PASSWORD"],
           }
-          EOF
+          with open(os.path.join(sdir, "signing-backup.json"), "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+          PY
           echo "config_path=$SDIR/signing-backup.json" >> "$GITHUB_OUTPUT"
 
       - name: Build and sign APK
