@@ -533,7 +533,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
                 this,
                 mPalette,
                 "推理后端",
-                mimoSupported ? "每次请求都使用所选的本地模型。" : "小米 MiMo 仅支持玄戒芯片设备。",
+                mimoSupported ? "每次请求都使用所选的本地模型。" : "小米系统模型仅支持玄戒芯片设备。",
                 inferenceEngineLabel(mInferenceEngine),
                 false,
                 true,
@@ -1060,7 +1060,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         boolean modelReady = mLastConfig != null && mLastConfig.getBoolean(Config.KEY_MODEL_READY);
         if (!modelReady) {
             mReduceRow.summary.setText(Config.isMimoBackend(mInferenceEngine)
-                    ? "使用系统勿扰规则。系统 MiMo 就绪后可智能放行重要通知。"
+                    ? "使用系统勿扰规则。系统模型就绪后可智能放行重要通知。"
                     : "使用系统勿扰规则。下载模型后可智能放行重要通知。");
         } else {
             mReduceRow.summary.setText("开启系统勿扰，由 AI 放行重要通知。");
@@ -1106,7 +1106,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         int selected = Config.isMimoBackend(mInferenceEngine) ? 0 : 1;
         List<HyperSettingsUi.ChoiceItem> items = Arrays.asList(
                 new HyperSettingsUi.ChoiceItem(
-                        "小米 MiMo（系统模型）",
+                        "小米系统模型",
                         "使用 HyperOS 内置模型，无需另行下载模型"),
                 new HyperSettingsUi.ChoiceItem(
                         "MNN 本地模型",
@@ -1140,7 +1140,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
 
     private static String inferenceEngineLabel(String backend) {
         return Config.isMimoBackend(backend)
-                ? "小米 MiMo（系统模型）" : "MNN 本地模型";
+                ? "小米系统模型" : "MNN 本地模型";
     }
 
     private void saveInferenceEngine(String target, String previous) {
@@ -1618,7 +1618,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
             return;
         }
         if (mimo) {
-            mAlwaysLoadRow.summary.setText("系统 MiMo 由 HyperOS 管理，无需模块保持模型常驻。");
+            mAlwaysLoadRow.summary.setText("系统模型由 HyperOS 管理，无需模块保持模型常驻。");
             return;
         }
         boolean modelReady = mLastConfig != null && mLastConfig.getBoolean(Config.KEY_MODEL_READY);
@@ -1690,7 +1690,7 @@ public final class MainActivity extends Activity implements ModelDownloadManager
         if (Config.isMimoBackend(mInferenceEngine)) {
             String status = mLastConfig == null ? MiMoProtocol.DISCONNECTED
                     : mLastConfig.getString(MiMoProtocol.KEY_MODEL_STATUS, MiMoProtocol.DISCONNECTED);
-            boolean ready = MiMoProtocol.READY.equals(status);
+            boolean ready = MiMoProtocol.isReady(status);
             mModelRow.row.setOnClickListener(null);
             mModelRow.row.setClickable(false);
             mModelRow.row.setFocusable(false);
