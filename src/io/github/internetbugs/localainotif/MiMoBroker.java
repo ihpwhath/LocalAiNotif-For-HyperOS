@@ -108,37 +108,6 @@ public final class MiMoBroker {
         return error("unknown MiMo worker method");
     }
 
-    /** Convenience entry points for a direct switch in InferenceProvider.call. */
-    public Bundle claim(String arg, Bundle extras) {
-        return handleWorkerCall(MiMoProtocol.METHOD_CLAIM, arg, extras);
-    }
-
-    public Bundle renew(Bundle extras) {
-        enforceAiServiceCaller();
-        return renewTrusted(extras);
-    }
-
-    public Bundle complete(String arg, Bundle extras) {
-        enforceAiServiceCaller();
-        return finishTrusted(true, arg, extras);
-    }
-
-    public Bundle fail(String arg, Bundle extras) {
-        enforceAiServiceCaller();
-        return finishTrusted(false, arg, extras);
-    }
-
-    public Bundle release(Bundle extras) {
-        enforceAiServiceCaller();
-        return releaseTrusted(extras);
-    }
-
-    public Bundle enqueueAndAwait(String systemPrompt, String userPrompt, double temperature,
-            int maxTokens, boolean enableThinking, long timeoutMs) {
-        return enqueueAndAwait(systemPrompt, userPrompt, temperature, maxTokens,
-                enableThinking, timeoutMs, null);
-    }
-
     /**
      * Enqueues and synchronously waits for one raw model result.
      *
@@ -149,6 +118,9 @@ public final class MiMoBroker {
             int maxTokens, boolean enableThinking, long timeoutMs, String stableRequestId) {
         String validation = validateGeneration(systemPrompt, userPrompt, temperature, maxTokens);
         if (validation != null) return error(validation);
+        if (MiMoProtocol.UNAVAILABLE.equals(modelStatus())) {
+            return error(MiMoProtocol.modelDescription(MiMoProtocol.UNAVAILABLE));
+        }
         if (!synchronousWaiters.tryAcquire()) {
             return error("too many concurrent MiMo requests");
         }
@@ -741,8 +713,7 @@ public final class MiMoBroker {
 
         boolean report(String workerRevision, String reported, long now) {
             if (!enabled || !revision.equals(workerRevision)) return false;
-            modelStatus = MiMoProtocol.READY.equals(reported) || MiMoProtocol.FAILED.equals(reported)
-                    ? reported : MiMoProtocol.CHECKING;
+            modelStatus = MiMoProtocol.isWorkerStatus(reported) ? reported : MiMoProtocol.CHECKING;
             lastContact = now;
             return true;
         }

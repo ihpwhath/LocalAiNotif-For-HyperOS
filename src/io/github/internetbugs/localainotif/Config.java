@@ -85,8 +85,8 @@ public final class Config {
     public static final String ACTION_GLOW_STYLE_CHANGED = "io.github.internetbugs.localainotif.GLOW_STYLE_CHANGED";
     public static final String EXTRA_FROM_SYSTEM_SETTINGS = "localai_from_system_settings";
     public static final String LAUNCHER_ALIAS_CLASS = "io.github.internetbugs.localainotif.MainActivityLauncher";
-    static final int MODULE_VERSION_CODE = 30;
-    static final String MODULE_VERSION_NAME = "2.3.0";
+    static final int MODULE_VERSION_CODE = 36;
+    static final String MODULE_VERSION_NAME = "2.3.3";
     static final String KEY_MODEL_READY = "model_ready";
     static final String KEY_ENGINE_LOADED = "engine_loaded";
     static final String KEY_ENGINE_LOADING = "engine_loading";
@@ -146,8 +146,46 @@ public final class Config {
     }
 
     static boolean supportsMimoBackend() {
-        return isXringDevice(Build.MANUFACTURER, Build.DEVICE,
+        return isSystemModelDevice(Build.MANUFACTURER, Build.DEVICE,
                 Build.SOC_MODEL, Build.HARDWARE, Build.BOARD);
+    }
+
+    static boolean isSystemModelDevice(String manufacturer, String device, String... platformIds) {
+        return isXringDevice(manufacturer, device, platformIds)
+                || isXiaomi18SeriesDevice(manufacturer, device, platformIds);
+    }
+
+    static boolean usesQualcommMimoClassifier(String backend) {
+        return usesQualcommMimoClassifier(backend, Build.MANUFACTURER, Build.DEVICE,
+                Build.SOC_MODEL, Build.HARDWARE, Build.BOARD);
+    }
+
+    static boolean usesQualcommMimoClassifier(String backend, String manufacturer, String device,
+            String... platformIds) {
+        return isMimoBackend(backend)
+                && !isXringDevice(manufacturer, device, platformIds)
+                && isXiaomi18SeriesDevice(manufacturer, device, platformIds);
+    }
+
+    static boolean isXiaomi18SeriesDevice(String manufacturer, String device, String... platformIds) {
+        if (!"Xiaomi".equalsIgnoreCase(manufacturer)) return false;
+        for (String platformId : platformIds) {
+            if (platformId == null) continue;
+            String id = platformId.trim().toLowerCase(Locale.ROOT);
+            if (id.startsWith("sm8950") || id.startsWith("sm8975")
+                    || id.startsWith("qcom8950") || id.startsWith("qcom8975")
+                    || id.startsWith("qcom_qnn_8950") || id.startsWith("qcom_qnn_8975")
+                    || id.equals("8ee6") || id.contains("snapdragon 8 elite extreme gen 6")) {
+                return true;
+            }
+        }
+        // Xiaomi 18 series devices can report a generic board such as "art" or a shared SM8850
+        // identifier on some builds: hongkong is 18 Pro (SM8950), madrid is 18 Pro Max (8EE6/SM8975).
+        if (device == null) return false;
+        return switch (device) {
+            case "hongkong", "madrid" -> true;
+            default -> false;
+        };
     }
 
     static boolean isXringDevice(String manufacturer, String device, String... platformIds) {
