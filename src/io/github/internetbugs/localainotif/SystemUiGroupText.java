@@ -112,6 +112,8 @@ final class SystemUiGroupText {
 
     private final WeakHashMap<ViewGroup, WeakReference<OverlayState>> overlays = new WeakHashMap<>();
     private final Set<View> hiddenHybrids = Collections.newSetFromMap(new WeakHashMap<>());
+    private Set<ViewGroup> checkedAfterReload;
+    private volatile boolean disposed;
     private final Runnable glowStyleListener = this::onGlowStyleChanged;
     private final Map<String, String> revealedSummaries = new LinkedHashMap<>(32, 0.75f, true) {
         @Override
@@ -130,12 +132,86 @@ final class SystemUiGroupText {
         static final GroupState NONE = new GroupState(Mode.NONE, null, null, null, null);
     }
 
+    private static volatile SystemUiGroupText sInstance;
+
     static void install(ModuleMain module, ClassLoader loader) {
         try {
-            new SystemUiGroupText(module, loader);
+            sInstance = new SystemUiGroupText(module, loader);
             DiagnosticLog.xposed(module, Log.INFO, TAG, "Hooked merged group summary view (Nebula Aurora)");
         } catch (Exception e) {
             DiagnosticLog.xposed(module, Log.ERROR, TAG, "Failed to hook merged group summary view", e);
+        }
+    }
+
+    static Object captureHotReloadState() {
+        SystemUiGroupText inst = sInstance;
+        if (inst == null) return null;
+        return new Object[]{
+                new LinkedHashMap<>(inst.revealedSummaries),
+                new ArrayList<>(inst.overlays.keySet())
+        };
+    }
+
+    static void onHotReloading() {
+        SystemUiGroupText inst = sInstance;
+        sInstance = null;
+        if (inst == null) return;
+        inst.disposed = true;
+        ModuleMain.runOnMainSync(inst::teardownOnMain);
+    }
+
+    static void restoreAfterHotReload(Object state) {
+        SystemUiGroupText inst = sInstance;
+        if (inst == null || inst.disposed) return;
+        // Older snapshots omit containers. Inspect each live container on its first bind only.
+        inst.checkedAfterReload = Collections.newSetFromMap(new WeakHashMap<>());
+        for (Object item : ModuleMain.restoreRevealCache(state, inst.revealedSummaries)) {
+            if (!(item instanceof ViewGroup container)) continue;
+            try {
+                Object parent = inst.containingRow.get(container);
+                if (parent == null || inst.getChildrenContainer.invoke(parent) != container) continue;
+                inst.update(parent, false);
+                container.requestLayout();
+                container.invalidate();
+            } catch (Exception e) {
+                DiagnosticLog.w(TAG, "Failed to restore group summary after hot reload", e);
+            }
+        }
+    }
+
+    private void teardownOnMain() {
+        for (ViewGroup container : new ArrayList<>(overlays.keySet())) {
+            OverlayState state = overlayFor(container);
+            if (state == null) continue;
+            try {
+                state.view.resetAllVisuals();
+                state.view.setVisibility(View.GONE);
+                container.removeView(state.view);
+            } catch (Exception e) {
+                DiagnosticLog.w(TAG, "Failed to detach group summary", e);
+            }
+        }
+        overlays.clear();
+        for (View hybrid : new ArrayList<>(hiddenHybrids)) {
+            try {
+                restoreSingleLine(hybrid);
+            } catch (Exception e) {
+                DiagnosticLog.w(TAG, "Failed to restore original notification line", e);
+            }
+        }
+        hiddenHybrids.clear();
+    }
+
+    private static void removeStaleOverlays(ViewGroup container) {
+        // Each reload uses a new class loader. Detaching the old view also unregisters
+        // its pre-draw listener and cancels its animations in onDetachedFromWindow.
+        for (int i = container.getChildCount() - 1; i >= 0; i--) {
+            View child = container.getChildAt(i);
+            if (child != null && !(child instanceof NebulaSummaryView)
+                    && NebulaSummaryView.class.getName().equals(child.getClass().getName())) {
+                child.setVisibility(View.GONE);
+                container.removeViewAt(i);
+            }
         }
     }
 
@@ -206,6 +282,7 @@ final class SystemUiGroupText {
     }
 
     private void onGlowStyleChanged() {
+        if (disposed) return;
         boolean xiaoAi = GlowStyle.isXiaoAi();
         List<ViewGroup> snapshot = new ArrayList<>(overlays.keySet());
         for (ViewGroup container : snapshot) {
@@ -412,7 +489,8 @@ final class SystemUiGroupText {
         return false;
     }
 
-    private GroupState resolveState(ViewGroup container, Object parent, List<?> children) throws Exception {
+    private GroupState resolveState(ViewGroup container, Object parent, List<?> children,
+            OverlayState overlay) throws Exception {
         if (container == null || parent == null || children == null || children.size() < 2) {
             return GroupState.NONE;
         }
@@ -432,7 +510,6 @@ final class SystemUiGroupText {
 
         boolean priorityGroup = PriorityNotification.isGroupSummary(summary);
         GroupSummaryData.SummarySource source = new GroupSummaryData.SummarySource(summary);
-        OverlayState overlay = overlayFor(container);
         ArrayList<StatusBarNotification> active = overlay == null
                 ? new ArrayList<>(children.size()) : overlay.versionChildren;
         if (active.size() != children.size()) {
@@ -485,8 +562,9 @@ final class SystemUiGroupText {
     }
 
     private void update(Object parent, boolean deferHeightNotify) throws Exception {
-        if (parent == null) return;
+        if (disposed || parent == null) return;
         ViewGroup container = (ViewGroup) getChildrenContainer.invoke(parent);
+        if (container == null && hiddenHybrids.isEmpty()) return;
         List<?> children = (List<?>) getChildren.invoke(parent);
         if (container == null) {
             if (children != null) {
@@ -495,8 +573,11 @@ final class SystemUiGroupText {
             return;
         }
 
-        GroupState resolved = resolveState(container, parent, children);
+        if (checkedAfterReload != null && checkedAfterReload.add(container)) {
+            removeStaleOverlays(container);
+        }
         OverlayState state = overlayFor(container);
+        GroupState resolved = resolveState(container, parent, children, state);
         if (resolved.mode == Mode.NONE) {
             clearOverlay(container, parent, state, children, deferHeightNotify);
             return;
@@ -505,7 +586,7 @@ final class SystemUiGroupText {
         View hybrid0 = (View) getSingleLine.invoke(children.get(0));
         if (state == null) {
             if (hybrid0 == null) return;
-            state = ensureOverlay(container);
+            state = createOverlay(container);
         }
 
         boolean returningToSummary = state.mode == Mode.SUMMARY && !state.showingCollapsedContent
@@ -656,10 +737,8 @@ final class SystemUiGroupText {
         return state != null && state.view.getParent() == container ? state : null;
     }
 
-    private OverlayState ensureOverlay(ViewGroup container) {
+    private OverlayState createOverlay(ViewGroup container) {
         GlowStyle.initInSystemUi(container.getContext());
-        OverlayState state = overlayFor(container);
-        if (state != null) return state;
         NebulaSummaryView view = new NebulaSummaryView(container.getContext());
         view.setClickable(false);
         view.setLongClickable(false);
@@ -671,13 +750,13 @@ final class SystemUiGroupText {
         float density = container.getResources().getDisplayMetrics().density;
         view.setLineSpacing(Math.round(2.4f * density), 1f);
         view.setVisibility(View.GONE);
-        container.addView(view);
         overlays.put(container, new WeakReference<>(view.state));
+        container.addView(view);
         return view.state;
     }
 
     private void beforeOverlayDraw(ViewGroup container, OverlayState state) {
-        if (state.mode == Mode.NONE) return;
+        if (disposed || state.mode == Mode.NONE || state != overlayFor(container)) return;
         Object parent = null;
         List<?> children = null;
         boolean canDraw = false;
@@ -782,7 +861,8 @@ final class SystemUiGroupText {
         float fontScale = cfg.fontScale;
         int nightMask = cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK;
         float textSizePx = state.view.getTextSize();
-        boolean appearanceChanged = state.darkSurface != darkSurface
+        boolean labelChanged = state.view.badgeSpan.refreshLabel();
+        boolean appearanceChanged = labelChanged || state.darkSurface != darkSurface
                 || state.xiaoAiStyle != xiaoAi
                 || state.fontScale != fontScale
                 || state.nightMask != nightMask
@@ -790,7 +870,8 @@ final class SystemUiGroupText {
 
         if (!resolved.summaryText.equals(state.rawText) || !Objects.equals(resolved.deviceName, state.deviceName)
                 || appearanceChanged) {
-            boolean metricChanged = state.fontScale != fontScale || Math.abs(state.textSizePx - textSizePx) > 0.5f;
+            boolean metricChanged = labelChanged || state.fontScale != fontScale
+                    || Math.abs(state.textSizePx - textSizePx) > 0.5f;
             state.rawText = resolved.summaryText;
             state.deviceName = resolved.deviceName;
             state.darkSurface = darkSurface;
@@ -802,9 +883,11 @@ final class SystemUiGroupText {
             state.view.setDarkSurface(darkSurface);
             state.view.setGlowStyle(xiaoAi);
             String displayText = formatForDisplay(resolved.summaryText, isMiuiStyle());
-            if (resolved.deviceName != null) displayText = "来自 " + resolved.deviceName + " · " + displayText;
+            if (resolved.deviceName != null) {
+                displayText = Messages.FROM_DEVICE.get() + resolved.deviceName + " · " + displayText;
+            }
             state.view.setText(state.view.buildSummarySpannable(displayText));
-            state.view.setContentDescription(NebulaSummaryVisuals.LABEL + "：" + displayText);
+            state.view.setContentDescription(Messages.SUMMARY.describe(displayText));
             layoutSpecChanged = true;
         }
         if (layoutSpecChanged) {
@@ -963,6 +1046,7 @@ final class SystemUiGroupText {
                 state.heightNotifyScheduled = true;
                 container.post(() -> {
                     state.heightNotifyScheduled = false;
+                    if (disposed || state != overlayFor(container)) return;
                     try {
                         notifyRowHeightChanged(container, containingRow.get(container));
                     } catch (Throwable e) {

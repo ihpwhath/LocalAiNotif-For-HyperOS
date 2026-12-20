@@ -268,6 +268,53 @@ final class SystemUiReduceIsland {
         }
     }
 
+    static Object captureHotReloadState() {
+        return new Object[]{
+                systemUiContext,
+                islandContent,
+                new java.util.ArrayList<>(hookedPluginLoaders),
+                lastAnnounced
+        };
+    }
+
+    static void onHotReloading() {
+        mainHandler.removeCallbacks(safetyRemove);
+        ModuleMain.runOnMainSync(() -> {
+            removeCard();
+            for (IslandTextGlowController ctrl : new java.util.ArrayList<>(activeTextControllers.values())) {
+                try {
+                    ctrl.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            activeTextControllers.clear();
+        });
+        hookedPluginLoaders.clear();
+        shaderNebulaApplied.clear();
+        ourBigIslandGlowActive = false;
+        systemUiContext = null;
+        islandContent = null;
+        islandDataClass = null;
+    }
+
+    static void restoreAfterHotReload(ModuleMain m, ClassLoader loader, Object state) {
+        if (!(state instanceof Object[] arr) || arr.length != 4) return;
+        if (arr[0] instanceof Context ctx) systemUiContext = ctx;
+        if (arr[1] != null) islandContent = arr[1];
+        if (arr[3] instanceof Boolean b) lastAnnounced = b;
+        try {
+            islandDataClass = loader.loadClass(CNAME_ISLAND_DATA);
+        } catch (Throwable ignored) {
+        }
+        if (arr[2] instanceof java.util.List<?> loaders) {
+            for (Object item : loaders) {
+                if (item instanceof ClassLoader pluginLoader) {
+                    installPluginHooks(m, pluginLoader);
+                }
+            }
+        }
+    }
+
     /**
      * 仅在状态翻转时被 SystemUiReduceInterruptions.refreshUiAfterStateChange(主线程)调用。
      */
@@ -290,7 +337,8 @@ final class SystemUiReduceIsland {
         try {
             boolean xiaoAi = GlowStyle.isXiaoAi();
             String accent = active ? GlowStyle.islandFallbackHighlightHex(xiaoAi) : "#B4BAC6";
-            String title = active ? "减少干扰已开启" : "减少干扰已关闭";
+            String title = active ? Messages.REDUCE_ON.get()
+                    : Messages.REDUCE_OFF.get();
 
             Bundle pics = new Bundle();
             pics.putParcelable(PIC_KEY, islandIcon(active));

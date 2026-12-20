@@ -226,7 +226,7 @@ final class ReleaseUpdate {
                             String nextBody = nextQuote.group(1).trim();
                             if (!nextBody.isEmpty() && !GITHUB_ALERT.matcher(nextBody).matches()
                                     && !LIST_ITEM.matcher(nextBody).matches()) {
-                                spans.add(new InlineSpan(InlineStyle.PLAIN, "："));
+                                spans.add(new InlineSpan(InlineStyle.PLAIN, Messages.SEPARATOR.get()));
                                 spans.addAll(parseInline(nextBody));
                                 i++;
                             }
@@ -290,11 +290,11 @@ final class ReleaseUpdate {
 
     private static String alertLabel(String kind) {
         return switch (kind) {
-            case "IMPORTANT" -> "重要提示";
-            case "NOTE" -> "说明";
-            case "TIP" -> "提示";
-            case "WARNING" -> "注意";
-            case "CAUTION" -> "警告";
+            case "IMPORTANT" -> Messages.IMPORTANT.get();
+            case "NOTE" -> Messages.NOTE.get();
+            case "TIP" -> Messages.TIP.get();
+            case "WARNING" -> Messages.WARNING.get();
+            case "CAUTION" -> Messages.CAUTION.get();
             default -> kind;
         };
     }

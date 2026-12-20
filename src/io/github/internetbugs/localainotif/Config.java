@@ -34,6 +34,9 @@ public final class Config {
     public static final boolean DEFAULT_REDUCE_ENABLED = false;
     public static final String KEY_REDUCE_LOCK_SCREEN_ONLY = "reduce_lock_screen_only";
     public static final boolean DEFAULT_REDUCE_LOCK_SCREEN_ONLY = false;
+    static final String KEY_DISABLE_REDUCE_LOCKSCREEN = "disable_reduce_lockscreen";
+    static final boolean DEFAULT_DISABLE_REDUCE_LOCKSCREEN = false;
+    static final String ACTION_RESTART_SYSTEM_UI = "io.github.internetbugs.localainotif.RESTART_SYSTEM_UI";
     public static final String KEY_REDUCE_FILTER_ICONS = "reduce_filter_icons";
     public static final boolean DEFAULT_REDUCE_FILTER_ICONS = false;
     public static final String KEY_REDUCE_NORMAL_SOUNDS = "reduce_normal_sounds";
@@ -78,6 +81,8 @@ public final class Config {
     };
     public static final String KEY_SHOW_IN_SYSTEM_SETTINGS = "show_in_system_settings";
     public static final boolean DEFAULT_SHOW_IN_SYSTEM_SETTINGS = false;
+    static final String KEY_MODULE_LANGUAGE = "module_language";
+    static final String ACTION_MODULE_LANGUAGE_CHANGED = "io.github.internetbugs.localainotif.MODULE_LANGUAGE_CHANGED";
     public static final String KEY_GLOW_STYLE = "glow_style";
     public static final String GLOW_STYLE_XIAOAI = "xiaoai";
     public static final String GLOW_STYLE_NEBULA = "nebula";
@@ -85,8 +90,9 @@ public final class Config {
     public static final String ACTION_GLOW_STYLE_CHANGED = "io.github.internetbugs.localainotif.GLOW_STYLE_CHANGED";
     public static final String EXTRA_FROM_SYSTEM_SETTINGS = "localai_from_system_settings";
     public static final String LAUNCHER_ALIAS_CLASS = "io.github.internetbugs.localainotif.MainActivityLauncher";
-    static final int MODULE_VERSION_CODE = 36;
-    static final String MODULE_VERSION_NAME = "2.3.3";
+    // A running system_server hook must report its own build, even after an APK upgrade.
+    static final int MODULE_VERSION_CODE = ModuleVersion.CODE;
+    static final String MODULE_VERSION_NAME = ModuleVersion.NAME;
     static final String KEY_MODEL_READY = "model_ready";
     static final String KEY_ENGINE_LOADED = "engine_loaded";
     static final String KEY_ENGINE_LOADING = "engine_loading";
@@ -224,7 +230,7 @@ public final class Config {
             case BACKEND_HEXAGON -> "Hexagon NPU";
             case BACKEND_VULKAN -> "Vulkan GPU";
             case BACKEND_CPU -> "CPU";
-            default -> "自动";
+            default -> Messages.AUTO.get();
         };
     }
 

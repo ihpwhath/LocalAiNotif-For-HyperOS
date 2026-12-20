@@ -141,6 +141,12 @@ Authority：`content://io.github.internetbugs.localainotif.provider`（独立 `:
 | `report_process_logs` | `SYSTEM_UID`、本应用 UID、带系统签名的目标作用域包 | 各进程回传内存环形日志缓冲区 |
 | `claim` / `renew` / `complete` / `fail` / `release` / `mimoWorkerStatus` | 带系统签名的 `com.xiaomi.aiservice` | `MiMoBroker` 私有 Worker 队列协议 |
 
+单条概括、普通分组摘要和重要通知分组摘要均按通知原文的语言生成。旧版保存的翻译设置和旧请求中的目标语言不再参与推理。热更新时丢弃已翻译的概括，旧译文摘要因指纹变化而失效。通知分类和 SystemUI 的内容版本指纹保持原样。
+
+日语和韩语通知使用对应语言的提示词，并核对常见日期、时刻和数字。多语混合分组沿用通用规则。明确改期的通知只向模型提供新时刻，真实时间段保留。分组结果未通过校验时，可在剩余推理时间内用简短提示词重试一次，仍不合格就保留原生预览。此逻辑与模块界面语言、通知分类无关。
+
+模块界面语言由 Android 的 `LocaleManager` 保存。`get_config` 返回 `module_language`，空字符串代表跟随系统，显式语言使用 `res/xml/locales_config.xml` 声明的标签。`set_config` 单独提交这一项。系统设置和 SystemUI 通过配置读取选择，只改变模块文案，不改变宿主进程的语言。`ACTION_LOCALE_CHANGED` 会通知 SystemUI 刷新文案并请求刷新控制中心磁贴。
+
 ### 3.2 内存驻留、墓碑冻结重试与卡死自愈
 
 - **模型常驻（`ModelKeepAliveService`）**：`always_load_model = true`（默认）且 MNN 模型就绪时，`system_server` 以 `BIND_AUTO_CREATE | BIND_NOT_FOREGROUND` 静默绑定 `:inference` 进程并触发预加载；`onBindingDied` 后 `2s` 自动重连。关闭常驻时，引擎按需加载并在无活跃推理后空闲 **`180s`（3 分钟）** 自动卸载。
@@ -156,21 +162,23 @@ Authority：`content://io.github.internetbugs.localainotif.provider`（独立 `:
 - **原生构建规格**：锁定 MNN 提交见 `.github/workflows/release.yml`（`MNN_COMMIT`），`arm64-v8a`、`android-24`、`c++_shared`、16KB 页对齐；开启 `MNN_HEXAGON=ON`、`MNN_HEXAGON_APP_POWER_HOLD=ON`（算子空闲约 `100ms` 后自动释放 DSP 高性能投票）、`MNN_VULKAN=ON`、`MNN_VULKAN_IMAGE=OFF`、`MNN_OPENCL=OFF`、`MNN_BUILD_LLM=ON`、`MNN_SUPPORT_TRANSFORMER_FUSE=ON`、`MNN_LOW_MEMORY=ON`。
 - **随包 DSP 算子库（`libs/hexagon/`）**：`libMNN_htpops.so`（内嵌 `tools/hexagon/device.c` FastRPC 探测接口）+ `v73 / v75 / v79 / v81 / v83 / v85` 六代 DSP 算子库。`v75` 构建自动应用 `worker-pool-v75.patch`（限制 DSP worker 池为 4 线程，预留 FastRPC/HMX 余量）与 `HvxV75Compat.h`（用 qfloat 指令替代小米 14 上返回零的 HVX IEEE 指令）。
 - **后端选择与模型图路由**：
-  - `自动` 模式在 `v75` 与 `>= v79` 上优先 Hexagon NPU，其次 Vulkan GPU，最后 CPU；`v73` 跳过自动启用，允许在「本地模型 › MNN 硬件后端」手动尝试。
+  - `自动` 模式在有对应算子库的 `v75` 和 `v79+` 设备上使用 **Hexagon NPU → CPU**。手动选择 Hexagon 也直接回退 CPU，避免通知推理与系统界面争抢 GPU。当前版本已成功使用过 NPU、暂时读不到架构号时也优先回退 CPU。
+  - 其他设备的 `自动` 模式通常使用 **Vulkan GPU → CPU**。其中 `v73` 可手动尝试 Hexagon。手动选择 Vulkan 仍使用 **Vulkan GPU → CPU**。预设图校验不通过时跳过 NPU 和后续 NPU 重试。
   - **Qwen3.5-2B（推荐）**：固定下载官方 C4 融合图（校验 `llm.mnn` 长度 `2,603,920` 字节与 SHA-256）。启用 Hexagon 时通过 `HexagonDispatch.hpp` + `HexagonGreedy.patch` 将完整 Transformer 算子与追加的 `TopKV2` 贪心采样（`localai_greedy_top1`）全部下沉至 NPU，CPU 仅负责分词与调度；缺算子时显式报错不静默回落 CPU。
   - **Qwen3.5-0.8B（可选）**：仅将 `Convolution` 与 `GatedRMSNorm` 下沉至 Hexagon，保持 NPU + CPU 混合推理。
   - **Qwen3-4B-Instruct-2507（可选，质量优先）**：ModelScope / HuggingFace 双源，MNN INT4，约 2.47 GB；校验 `llm.mnn` 长度 `1,558,936` 字节与 SHA-256 `cadec4b3…39b6fd`。小米 14（Hexagon v75）已验证整图 Hexagon 主体路径（`body=NPU`），`自动` 链为 **Hexagon → CPU**（Vulkan 冷启动单次生成 25 秒超时，不启用）。实测摘要净耗时约 `2.4s`、PSS 约 `117MiB`；CPU 约 `3.9s` / `2,536MiB`。
   - JNI 层每次调用均 `llm->reset()` 无状态执行，分类任务挂载 `BoundedJsonStreamBuf` 在 JSON 闭合或出现第 `n + 1` 条时立刻早停。
 - **探活、看门狗与熔断**：
   - 首次加载 Hexagon/Vulkan 执行短文本探活（`v75` 及非自动验证架构校验 `"2 + 3 = 5"` 精确回答，其余校验非空输出），防连续原生崩溃（2 次即熔断）。
-  - 单原生线程看门狗超时：加载 `45s`、首次探活 `45s`、生成 `25s`、销毁 `5s`。探活超时按 backend + model + version 记录 strike，两次才熔断。
-  - 自动 NPU 遇到连续超时进入基于 `BOOT_COUNT` 的阶梯冷却（`60s / 180s / 600s / 900s`）并在后台按需尝试恢复；手动 Hexagon 与 Vulkan 触发熔断后绑定 `MODULE_VERSION_CODE` 持久化记录，CPU 永不熔断。
+  - 原生线程看门狗限制加载和首次探活各 `45s`、生成 `25s`、销毁 `5s`。HyperOS 可能在后台预加载时冻结整个推理进程。加载和首次探活按 `1s` 分段等待同一个原生任务，每段最多扣除 `1s`。解冻后继续使用剩余预算，额外的调度延迟达到 `1s` 时记录到诊断日志。
+  - 已验证的 Hexagon 设备在自动和手动模式下共用超时恢复策略。首次超时后重启推理进程重试，连续两次超时则回退 CPU。成功生成后清除超时计数。旧版仅记录超时、缺少冷却时间的已验证设备可重新尝试 NPU。
+  - 冷却按 `BOOT_COUNT` 记录，依次等待 `60s / 180s / 600s`，当前版本曾成功运行的设备还可再等 `900s` 重试一次。常驻模式空闲时后台恢复，也可由下一次推理触发。耗尽后等设备重启或手动重载。输出校验失败按 APK 路径隔离，手动模式探活连续崩溃、实验性架构和 Vulkan 的熔断按版本号记录。CPU 永不熔断。
 
 ### 4.2 小米系统模型（玄戒芯片与小米 18 系列可选）
 
 - **设备准入（`Config.isSystemModelDevice`）**：限定 `Xiaomi` 厂商，并命中以下任一条件：`SOC_MODEL / HARDWARE / BOARD` 命中玄戒平台标识（`o1_asic` / `o3` / `xring*` / `玄戒*`）或设备代号属于 `{dijun, jinghu, violin, lhasa, yingtian}`；或 `SOC_MODEL / HARDWARE / BOARD` 命中 `SM8950` / `SM8975`（含变体）/ `qcom8950` / `qcom8975` / `qcom_qnn_8950` / `qcom_qnn_8975` / `8EE6`，或设备代号为 `hongkong`（小米 18 Pro）或 `madrid`（小米 18 Pro Max；其部分构建将 `SOC_MODEL` 上报为 `SM8850`，`BOARD` 为 `art`）。选中后不会静默回退 MNN，模型常驻由 HyperOS 自行管理。
 - **小米 18 系列高通 QNN 路由**：`com.xiaomi.aiservice` 在同一 `LLMKit` SDK 下通过 `mimo_lora_offline_xiaoai` API 路由到系统下发的高通 QNN 运行时与模型（如 SM8950 上的 `mimo_dev_qcom8950` / `mimo_lora_offline_xiaoai_qcom8950`，8EE6 / SM8975 设备由系统对应平台运行时提供）；`MiMoWorker` 仍复用同一 `LLMKit init -> postChat` 协议与探活流程，不依赖玄戒专用 F1 通道。
-- **按机型自适应提示词与解析**：`MiMoWorker.buildMessagePlan` 由 `Config.isXringDevice` / `Config.isXiaomi18SeriesDevice` 自动选择路径：玄戒机型继续使用原有 `COMMON_MIMO_RULES` + `CLASSIFICATION_MIMO_RULES` 等约束；小米 18 系列分类改用带类别与 `vip` 示例的 `QUALCOMM_CLASSIFICATION_RULES`，摘要与概括仍共用原规则。`Classifier.parseJson` 兼容高通 QNN MiMo 对 `noise` 条目省略 `vip` 的紧凑 JSON（显式 `vip=true` 仍判为矛盾并丢弃）。
+- **按机型自适应提示词与解析**：`MiMoWorker.buildMessagePlan` 由 `Config.isXringDevice` / `Config.isXiaomi18SeriesDevice` 自动选择路径：玄戒机型继续使用原有 `COMMON_MIMO_RULES` + `CLASSIFICATION_MIMO_RULES` 等约束；小米 18 系列分类改用带类别与 `vip` 示例的 `QUALCOMM_CLASSIFICATION_RULES`，中文通知沿用中文摘要与概括规则。外语通知自带原文语言指令，MiMo 和 F1 均保留这些指令。`Classifier.parseJson` 兼容高通 QNN MiMo 对 `noise` 条目省略 `vip` 的紧凑 JSON（显式 `vip=true` 仍判为矛盾并丢弃）。
 - **持久化 Broker（`MiMoBroker`）**：`:inference` 进程维护 SQLite WAL 数据库 `mimo_broker.db`，通过 `claim / renew / complete / fail / release` 与随机租约保证请求不因 Binder 重试或进程重建丢失；终态写回后立即清空表内提示词正文。控制变更通过授权给 `com.xiaomi.aiservice` 的 `CONTROL_URI`（`/_mimo_visibility`）`ContentObserver` 通知，并短时绑定 `LLMManagerService` 唤醒服务。
 - **MiMo 与 `dijun` 端侧 F1 路由（`MiMoWorker` + `F1CreationClient` + `F1CreationHook`）**：
   1. 优先读取 `<deviceProtectedDataDir>/taiyi/config/device_info.json` 判定设备是否下发/可下载系统 MiMo；若可用，反射调用 `LLMKit`（`mimo_lora_offline_xiaoai`）执行探活与推理。
@@ -185,7 +193,7 @@ Authority：`content://io.github.internetbugs.localainotif.provider`（独立 `:
 |---|---|
 | **批量分类（`Classifier`）** | 单次输出紧凑 JSON `{"items":[{"id":"1","class":"important\|normal\|noise","vip":true}]}`；单条正文截断 `256` 字，输出上限 `min(20 + 24*n, 320)` token；**纯端侧语义按主要用途判定**，无硬编码关键词兜底或聊天白名单；`vip = true` 仅在 `class == important` 时有效；截断时 `salvageItems` 仅抢救已闭合对象。 |
 | **AI 摘要（`NotificationSummaries` + `SystemUiGroupText`）** | 默认开启（`screen_on=true`, `threshold=1`, `wait=0s`, `min_length=15`）。每批提取 `MessagingStyle` 最新 4 轮与 `InboxStyle` 最新 4 行，送入模型最新 8 条（每条截断 `120` 字），`maxTokens=128`，展示上限 `112` 单位与 `4` 行自适应高度。超出窗口或多发件人时确定性补余量尾注。宁缺毋滥护栏拦截空值、提示词泄漏、复读、照抄与篡改/遗漏显式验证码/取件码，**不做规则截断兜底**。Extras：`localai.group_summary` / `localai.group_fingerprint` / `localai.group_summarizing_fp`。 |
-| **AI 概括（`NotificationRecap` + `SystemUiNotificationRecap`）** | 默认关闭（`recap_screen_on=true`, `recap_min_length=80`，支持 `50/80/120/200` 汉字阈值）。正文上限 `2400` 字，串行单槽防拥塞，输出上限 `62` 单位与 2 句，严格维持原生卡片高度与 4 阶段动效，横幅/展开态显示原文。Extras：`localai.notification_recap` / `localai.notification_recap_in_flight`。 |
+| **AI 概括（`NotificationRecap` + `SystemUiNotificationRecap`）** | 默认关闭（`recap_screen_on=true`, `recap_min_length=80`，支持 `50/80/120/200` 汉字阈值）。与分组摘要一样，按消息原文的语言生成。正文上限 `2400` 字，串行单槽防拥塞，输出上限 `62` 单位与 2 句，严格维持原生卡片高度与 4 阶段动效，横幅/展开态显示原文。Extras：`localai.notification_recap` / `localai.notification_recap_in_flight`。 |
 | **重要通知专区（`PriorityNotification` + `PriorityGroups` + `SystemUiPrioritySection`）** | 默认开启；确认 `important && vip` 后写 `localai.priority`。同应用/同源 >=2 条 VIP 聚合成合成折叠组（`SUMMARY_ID = 0x4c414e03`）并生成 VIP 专属摘要。通知中心连续合卡 + 共享 7 叶丝带底栏 + AGSL 外沿流光，解锁下拉普通通知分层入场。 |
 | **噪音过滤（`PromotionNotification` + `SystemUiPromotions`）** | 默认关闭；绕过摘要等待与字数门槛，后台分批（每批 10 条）判定后写 `localai.promotion_version = postTime`。解锁态收纳至底部原生「推广通知」折叠页，锁屏隐藏；关闭开关时清除标记并静默恢复有效通知。 |
 | **减少干扰（`ReduceInterruptions*` + `SystemUiReduce*`）** | 默认关闭；基于 `ZenMode` 开启并快照既有通知（不追补）。新通知即时跳过门槛分类，fail-closed 静默；确认 VIP 后写 `localai.reduce_breakthrough_fp` 与 `localai.reduce_alert_seq`，在 `6000ms` 窗口内单次补提醒。锁屏保留 VIP/放行/来电/闹钟/提醒/日程/导航/媒体，点按标识或空白处上滑临时展开；自动避让 HyperMusicCover 锁屏超级岛与媒体卡。支持 `4` 项子开关（音量面板快捷开关默认开启，其余 3 项默认关闭）。 |
@@ -195,6 +203,7 @@ Authority：`content://io.github.internetbugs.localainotif.provider`（独立 `:
 
 ## 6. UI 视觉、诊断导出与发版工程链
 
+- **界面国际化** 由 `tools/i18n.py` 在构建时将 [翻译文件](../i18n/README.md) 生成为 `Messages.java`，设置页、服务和注入的系统进程共用一份文案。
 - **设置页与光效系统**：纯 Java View 实现 HyperOS 4 规范（`HyperSettingsUi`、`MainActivity`、`SummarySettingsActivity`、`ModelDownloadActivity`、`AboutActivity`），支持「超级小爱流光（`xiaoai`，默认）」与「星云极光（`nebula`）」跨进程热切换（`GlowStyle`）。
 - **脱敏诊断与日志导出（`DiagnosticLog` + `LogExporter`）**：各进程维护内存环形缓冲区，导出时经 `ACTION_DUMP_LOGS` 广播汇聚 `app` / `:inference` / `system_server` / `com.android.systemui` / `com.miui.notification` / `com.android.settings` / `com.xiaomi.aiservice` 日志，自动隐藏通知标题，支持分享、保存到 `下载/LocalAiNotif` 与 SAF 另存为。
 - **构建、测试与发版**：

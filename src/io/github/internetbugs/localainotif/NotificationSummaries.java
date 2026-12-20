@@ -27,8 +27,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -41,8 +46,11 @@ final class NotificationSummaries {
             Comparator.comparingLong((Entry entry) -> entry.when)
                     .thenComparing(entry -> entry.sbn.getKey());
     private final ExecutorService executor = Executors.newFixedThreadPool(3);
+    private final HandlerThread workerThread;
     private final Context context;
     private final Handler handler;
+    private final List<BroadcastReceiver> receivers = new ArrayList<>();
+    private volatile boolean disposed;
     private final Object service;
     private final Object lock;
     private final Object listeners;
@@ -73,6 +81,7 @@ final class NotificationSummaries {
     private final ArrayDeque<PendingTransientRetry> pendingTransientRetries = new ArrayDeque<>();
     private final Runnable delayedTransientRetryRunner = this::drainTransientRetries;
     private String recapModelPath;
+    private boolean clearTranslatedRecaps;
     private long recapGeneration;
     private boolean recapInFlight;
     private String recapInFlightKey;
@@ -87,7 +96,7 @@ final class NotificationSummaries {
     private final AtomicLong listRevision = new AtomicLong();
     private volatile boolean priorityEnabled = Config.DEFAULT_PRIORITY_ENABLED;
     private boolean configReady;
-    private boolean keepAliveBound;
+    private final AtomicBoolean keepAliveBound = new AtomicBoolean();
     private final Runnable retryKeepAlive = () -> {
         if (configReady) updateModelKeepAlive(shouldKeepModelAlive(settings()));
     };
@@ -104,14 +113,8 @@ final class NotificationSummaries {
 
         @Override
         public void onBindingDied(ComponentName name) {
-            handler.post(() -> {
-                if (keepAliveBound) {
-                    keepAliveBound = false;
-                    try {
-                        context.unbindService(this);
-                    } catch (Throwable ignored) {
-                    }
-                }
+            postResult(() -> {
+                releaseModelKeepAlive();
                 DiagnosticLog.w(TAG, "Model keep-alive binding died; scheduling rebind");
                 handler.removeCallbacks(retryKeepAlive);
                 if (configReady && shouldKeepModelAlive(settings())) {
@@ -122,20 +125,12 @@ final class NotificationSummaries {
 
         @Override
         public void onNullBinding(ComponentName name) {
-            handler.post(() -> {
-                if (keepAliveBound) {
-                    keepAliveBound = false;
-                    try {
-                        context.unbindService(this);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
+            postResult(NotificationSummaries.this::releaseModelKeepAlive);
         }
     };
 
     NotificationSummaries(ModuleMain module, Context context, Object service,
-            ClassLoader loader, Supplier<Bundle> config) throws Exception {
+            ClassLoader loader, Supplier<Bundle> config, Bundle restoredState) throws Exception {
         this.context = context;
         this.service = service;
         this.frameworkSummary = formatFrameworkSummary(module);
@@ -156,9 +151,9 @@ final class NotificationSummaries {
             DiagnosticLog.w(TAG, "Failed to set up native priority groups", e);
         }
         priorityGroups = grouping;
-        HandlerThread worker = new HandlerThread("LocalAiNotif-notifications");
-        worker.start();
-        handler = new Handler(worker.getLooper());
+        workerThread = new HandlerThread("LocalAiNotif-notifications");
+        workerThread.start();
+        handler = new Handler(workerThread.getLooper());
         ReduceInterruptionsController reduce = null;
         try {
             reduce = new ReduceInterruptionsController(module, context, service, loader,
@@ -171,15 +166,18 @@ final class NotificationSummaries {
         this.config = new AsyncConfig(handler, Executors.newSingleThreadExecutor(), config,
                 this::onAsyncConfigUpdated);
         scheduler = new SummaryScheduler(context, handler, this.config, this::prepareDispatch);
+        // Restore before a broadcast or the first config fetch can trigger a scan.
+        if (restoredState != null) restoreHotReloadState(restoredState);
         android.content.IntentFilter filter = new android.content.IntentFilter();
         filter.addAction(android.content.Intent.ACTION_SCREEN_ON);
         filter.addAction(android.content.Intent.ACTION_SCREEN_OFF);
         filter.addAction(android.content.Intent.ACTION_USER_UNLOCKED);
         filter.addAction(Config.ACTION_CONFIG_CHANGED);
         filter.addAction(Config.ACTION_PING_SYSTEM_HOOK);
-        context.registerReceiver(new android.content.BroadcastReceiver() {
+        BroadcastReceiver systemReceiver = new android.content.BroadcastReceiver() {
             @Override
             public void onReceive(Context context, android.content.Intent intent) {
+                if (disposed) return;
                 String action = intent.getAction();
                 if (Config.ACTION_PING_SYSTEM_HOOK.equals(action)) {
                     reportHookActiveAsync();
@@ -193,9 +191,12 @@ final class NotificationSummaries {
                     refresh();
                 }
             }
-        }, filter, null, handler, Context.RECEIVER_EXPORTED);
-        context.registerReceiver(new BroadcastReceiver() {
+        };
+        receivers.add(systemReceiver);
+        context.registerReceiver(systemReceiver, filter, null, handler, Context.RECEIVER_EXPORTED);
+        BroadcastReceiver presentedReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context ignored, Intent intent) {
+                if (disposed) return;
                 ArrayList<String> keys = intent.getStringArrayListExtra(NotificationPresentation.KEYS);
                 long[] times = intent.getLongArrayExtra(NotificationPresentation.TIMES);
                 if (keys == null || times == null || keys.size() != times.length) return;
@@ -214,14 +215,233 @@ final class NotificationSummaries {
                 }
                 refresh();
             }
-        }, new IntentFilter(NotificationPresentation.ACTION), "android.permission.STATUS_BAR_SERVICE",
+        };
+        receivers.add(presentedReceiver);
+        context.registerReceiver(presentedReceiver, new IntentFilter(NotificationPresentation.ACTION), "android.permission.STATUS_BAR_SERVICE",
                 handler, Context.RECEIVER_EXPORTED);
         handler.post(this.config::refresh);
         reportHookActiveAsync();
     }
 
+    Bundle exportHotReloadState() {
+        // Only the notification handler may iterate the dispatcher's mutable caches.
+        Bundle state = new Bundle();
+        FutureTask<Bundle> snapshot = new FutureTask<>(this::snapshotResults);
+        if (handler.getLooper().isCurrentThread()) {
+            snapshot.run();
+        } else if (!handler.postAtFrontOfQueue(snapshot)) {
+            snapshot.cancel(false);
+        }
+        if (!snapshot.isCancelled()) {
+            try {
+                state = snapshot.get(500, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException | TimeoutException e) {
+                DiagnosticLog.w(TAG, "Could not snapshot notification results for hot reload", e);
+            } finally {
+                snapshot.cancel(false);
+            }
+        }
+        if (priorityGroups != null) {
+            state.putBundle("priority_groups", priorityGroups.exportHotReloadState());
+        }
+        if (reduceController != null) {
+            state.putBundle("reduce_controller", reduceController.exportHotReloadState());
+        }
+        return state;
+    }
+
+    private Bundle snapshotResults() {
+        Bundle state = new Bundle();
+        state.putBoolean("priority_enabled", priorityEnabled);
+        state.putBoolean("model_ready", modelReady);
+        state.putBoolean("promotion_enabled", promotionEnabled);
+        putTimes(state, "presented", presented);
+
+        // An interrupted request has no worker in the next generation. It must be eligible
+        // for dispatch again, including requests waiting for a transient retry.
+        Map<String, String> completed = new HashMap<>(attempted);
+        completed.keySet().removeAll(inFlight);
+        retriedTransientBatches.forEach(completed::remove);
+        ReduceInterruptionsController.putStringMap(state, "attempted", completed);
+
+        ArrayList<String> keys = new ArrayList<>();
+        ArrayList<String> fingerprints = new ArrayList<>();
+        ArrayList<String> channels = new ArrayList<>();
+        boolean[] important = new boolean[priorityDecisions.size()];
+        boolean[] promotions = new boolean[priorityDecisions.size()];
+        for (Map.Entry<String, PriorityDecision> entry : priorityDecisions.entrySet()) {
+            PriorityDecision decision = entry.getValue();
+            int index = keys.size();
+            keys.add(entry.getKey());
+            fingerprints.add(decision.fingerprint());
+            channels.add(decision.channelId());
+            important[index] = decision.important();
+            promotions[index] = decision.promotion();
+        }
+        state.putStringArrayList("pd_keys", keys);
+        state.putStringArrayList("pd_fps", fingerprints);
+        state.putStringArrayList("pd_channels", channels);
+        state.putBooleanArray("pd_important", important);
+        state.putBooleanArray("pd_promotion", promotions);
+
+        ArrayList<String> ids = new ArrayList<>();
+        ArrayList<String> groupFingerprints = new ArrayList<>();
+        ArrayList<String> summaries = new ArrayList<>();
+        boolean[] pending = new boolean[cachedGroups.size()];
+        for (Map.Entry<String, CachedGroup> entry : cachedGroups.entrySet()) {
+            CachedGroup group = entry.getValue();
+            pending[ids.size()] = group.pendingPresentation;
+            ids.add(entry.getKey());
+            groupFingerprints.add(group.fingerprint);
+            summaries.add(group.summary);
+        }
+        state.putStringArrayList("cg_ids", ids);
+        state.putStringArrayList("cg_fps", groupFingerprints);
+        state.putStringArrayList("cg_sums", summaries);
+        state.putBooleanArray("cg_pending", pending);
+
+        state.putString("recap_model", recapModelPath);
+        Map<String, Long> recaps = new HashMap<>();
+        synchronized (lock) {
+            for (Map.Entry<String, Object> entry : recapAttempts.entrySet()) {
+                String key = entry.getKey();
+                Object record = entry.getValue();
+                if (record != recordsByKey.get(key) || record == recapInFlightRecord
+                        || record == retriedTransientRecaps.get(key)) continue;
+                Entry current = entriesByKey.get(key);
+                if (current != null && current.record == record) recaps.put(key, current.sbn.getPostTime());
+            }
+        }
+        putTimes(state, "recap", recaps);
+        return state;
+    }
+
+    private void restoreHotReloadState(Bundle state) {
+        readTimes(state, "presented", presented);
+        priorityEnabled = state.getBoolean("priority_enabled", Config.DEFAULT_PRIORITY_ENABLED);
+        modelReady = state.getBoolean("model_ready", false);
+        promotionEnabled = state.getBoolean("promotion_enabled", false);
+        ReduceInterruptionsController.readStringMap(state, "attempted", attempted);
+        ArrayList<String> pdKeys = state.getStringArrayList("pd_keys");
+        ArrayList<String> pdFps = state.getStringArrayList("pd_fps");
+        ArrayList<String> pdChannels = state.getStringArrayList("pd_channels");
+        boolean[] pdImp = state.getBooleanArray("pd_important");
+        boolean[] pdPromo = state.getBooleanArray("pd_promotion");
+        if (pdKeys != null && pdFps != null && pdChannels != null && pdImp != null && pdPromo != null
+                && pdKeys.size() == pdFps.size() && pdKeys.size() == pdChannels.size()
+                && pdKeys.size() == pdImp.length && pdKeys.size() == pdPromo.length) {
+            for (int i = 0; i < pdKeys.size(); i++) {
+                String ch = "\0".equals(pdChannels.get(i)) ? null : pdChannels.get(i);
+                String key = pdKeys.get(i);
+                priorityDecisions.put(key, new PriorityDecision(pdFps.get(i), ch, pdImp[i], pdPromo[i]));
+                submittedItems.put(key, pdFps.get(i));
+            }
+        }
+        ArrayList<String> cgIds = state.getStringArrayList("cg_ids");
+        ArrayList<String> cgFps = state.getStringArrayList("cg_fps");
+        ArrayList<String> cgSums = state.getStringArrayList("cg_sums");
+        boolean[] cgPending = state.getBooleanArray("cg_pending");
+        if (cgIds != null && cgFps != null && cgSums != null && cgPending != null
+                && cgIds.size() == cgFps.size() && cgIds.size() == cgSums.size()
+                && cgIds.size() == cgPending.length) {
+            for (int i = 0; i < cgIds.size(); i++) {
+                CachedGroup g = new CachedGroup(cgFps.get(i), cgSums.get(i));
+                g.pendingPresentation = cgPending[i];
+                cachedGroups.put(cgIds.get(i), g);
+            }
+        }
+        recapModelPath = state.getString("recap_model");
+        // Old versions saved a non-empty locale when recaps could be translated.
+        String legacyRecapLanguage = state.getString("recap_language");
+        clearTranslatedRecaps = legacyRecapLanguage != null && !legacyRecapLanguage.isEmpty();
+        Map<String, Long> recaps = new HashMap<>();
+        readTimes(state, "recap", recaps);
+        synchronized (lock) {
+            for (Map.Entry<String, Long> entry : recaps.entrySet()) {
+                Object record = recordsByKey.get(entry.getKey());
+                if (record == null) continue;
+                try {
+                    StatusBarNotification sbn = (StatusBarNotification) getSbn.invoke(record);
+                    if (sbn != null && sbn.getPostTime() == entry.getValue()) {
+                        recapAttempts.put(entry.getKey(), record);
+                    }
+                } catch (ReflectiveOperationException e) {
+                    DiagnosticLog.w(TAG, "Failed to match notification recap after hot reload", e);
+                }
+            }
+        }
+        if (priorityGroups != null) {
+            priorityGroups.restoreHotReloadState(state.getBundle("priority_groups"));
+        }
+        if (reduceController != null) {
+            reduceController.restoreHotReloadState(state.getBundle("reduce_controller"));
+        }
+    }
+
+    private static void putTimes(Bundle state, String prefix, Map<String, Long> times) {
+        ArrayList<String> keys = new ArrayList<>(times.keySet());
+        long[] values = new long[keys.size()];
+        for (int i = 0; i < keys.size(); i++) values[i] = times.get(keys.get(i));
+        state.putStringArrayList(prefix + "_keys", keys);
+        state.putLongArray(prefix + "_times", values);
+    }
+
+    private static void readTimes(Bundle state, String prefix, Map<String, Long> times) {
+        ArrayList<String> keys = state.getStringArrayList(prefix + "_keys");
+        long[] values = state.getLongArray(prefix + "_times");
+        if (keys == null || values == null || keys.size() != values.length) return;
+        for (int i = 0; i < keys.size(); i++) times.put(keys.get(i), values[i]);
+    }
+
+    void shutdown() {
+        disposed = true;
+        try {
+            scheduler.shutdown();
+        } catch (Throwable ignored) {
+        }
+        if (reduceController != null) {
+            try {
+                reduceController.shutdown();
+            } catch (Throwable ignored) {
+            }
+        }
+        for (BroadcastReceiver receiver : receivers) {
+            try {
+                context.unregisterReceiver(receiver);
+            } catch (Throwable ignored) {
+            }
+        }
+        receivers.clear();
+        releaseModelKeepAlive();
+        handler.removeCallbacksAndMessages(null);
+        config.shutdown();
+        executor.shutdownNow();
+        workerThread.quitSafely();
+    }
+
+    private void submitWork(Runnable work) {
+        if (disposed) return;
+        try {
+            executor.execute(() -> {
+                if (!disposed) work.run();
+            });
+        } catch (RejectedExecutionException error) {
+            // Shutdown may race a scan already running on the notification handler.
+            if (!disposed) throw error;
+        }
+    }
+
+    private void postResult(Runnable result) {
+        if (disposed) return;
+        handler.post(() -> {
+            if (!disposed) result.run();
+        });
+    }
+
     private void reportHookActiveAsync() {
-        executor.execute(() -> {
+        submitWork(() -> {
             try {
                 Bundle info = new Bundle();
                 info.putInt(Config.KEY_SYSTEM_HOOK_VERSION_CODE, Config.MODULE_VERSION_CODE);
@@ -256,12 +476,13 @@ final class NotificationSummaries {
     }
 
     void refresh() {
+        if (disposed) return;
         listRevision.incrementAndGet();
         if (reduceController != null) reduceController.onNotificationListChanged();
         if (refreshPending.compareAndSet(false, true)) {
             handler.postDelayed(() -> {
                 refreshPending.set(false);
-                schedulerRefresh();
+                if (!disposed) schedulerRefresh();
             }, 150);
         }
     }
@@ -270,13 +491,12 @@ final class NotificationSummaries {
         return config.get();
     }
 
-    private void onReduceStateMirrored(boolean active) {
-        if (config != null) {
-            config.putBooleanLocal(Config.KEY_REDUCE_ENABLED, active);
-        }
+    private Runnable onReduceStateMirrored(boolean active) {
+        return config != null ? config.putBooleanLocal(Config.KEY_REDUCE_ENABLED, active) : null;
     }
 
     private void onAsyncConfigUpdated() {
+        if (disposed) return;
         configReady = true;
         if (reduceController != null) {
             reduceController.onConfigUpdated(settings());
@@ -285,7 +505,7 @@ final class NotificationSummaries {
     }
 
     private void schedulerRefresh() {
-        if (!configReady) return;
+        if (disposed || !configReady) return;
         Bundle currentSettings = settings();
         updateModelKeepAlive(shouldKeepModelAlive(currentSettings));
         boolean enabled = currentSettings.getBoolean(Config.KEY_PRIORITY_ENABLED, Config.DEFAULT_PRIORITY_ENABLED);
@@ -315,35 +535,36 @@ final class NotificationSummaries {
 
     private void updateModelKeepAlive(boolean enabled) {
         handler.removeCallbacks(retryKeepAlive);
-        if (enabled == keepAliveBound) return;
-        if (enabled) {
-            Intent intent = new Intent();
-            intent.setClassName("io.github.internetbugs.localainotif", "io.github.internetbugs.localainotif.ModelKeepAliveService");
-            try {
-                boolean ok = context.bindService(
-                        intent,
-                        keepAliveConnection,
-                        Context.BIND_AUTO_CREATE | Context.BIND_NOT_FOREGROUND);
-                keepAliveBound = ok;
-                DiagnosticLog.i(TAG, "Model keep-alive bind " + (ok ? "active" : "failed"));
-                if (!ok) {
-                    try {
-                        context.unbindService(keepAliveConnection);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            } catch (Throwable t) {
-                keepAliveBound = false;
-                DiagnosticLog.w(TAG, "Failed to bind model keep-alive service", t);
-            }
-        } else {
-            keepAliveBound = false;
-            try {
+        if (!enabled) {
+            releaseModelKeepAlive();
+            return;
+        }
+        if (disposed || keepAliveBound.get()) return;
+        Intent intent = new Intent();
+        intent.setClassName("io.github.internetbugs.localainotif", "io.github.internetbugs.localainotif.ModelKeepAliveService");
+        try {
+            boolean ok = context.bindService(intent, keepAliveConnection,
+                    Context.BIND_AUTO_CREATE | Context.BIND_NOT_FOREGROUND);
+            DiagnosticLog.i(TAG, "Model keep-alive bind " + (ok ? "active" : "failed"));
+            if (!ok) {
                 context.unbindService(keepAliveConnection);
-                DiagnosticLog.i(TAG, "Model keep-alive unbound");
-            } catch (Throwable t) {
-                DiagnosticLog.w(TAG, "Failed to unbind model keep-alive service", t);
+                return;
             }
+            // Teardown may have run while bindService was waiting for system_server.
+            keepAliveBound.set(true);
+            if (disposed) releaseModelKeepAlive();
+        } catch (Throwable t) {
+            DiagnosticLog.w(TAG, "Failed to bind model keep-alive service", t);
+        }
+    }
+
+    private void releaseModelKeepAlive() {
+        if (!keepAliveBound.getAndSet(false)) return;
+        try {
+            context.unbindService(keepAliveConnection);
+            DiagnosticLog.i(TAG, "Model keep-alive unbound");
+        } catch (Throwable t) {
+            DiagnosticLog.w(TAG, "Failed to unbind model keep-alive service", t);
         }
     }
 
@@ -576,7 +797,8 @@ final class NotificationSummaries {
         long generation;
         synchronized (lock) {
             if (listRevision.get() != revision) return;
-            boolean resetRecaps = !java.util.Objects.equals(modelPath, recapModelPath);
+            boolean resetRecaps = clearTranslatedRecaps || !java.util.Objects.equals(modelPath, recapModelPath);
+            clearTranslatedRecaps = false;
             if (resetRecaps) {
                 recapModelPath = modelPath;
                 recapGeneration++;
@@ -638,7 +860,7 @@ final class NotificationSummaries {
         String targetBody = body;
         int targetMinLength = recapMinLength;
         long targetGeneration = generation;
-        executor.execute(() -> {
+        submitWork(() -> {
             String recap = "";
             boolean transientFailure = false;
             try {
@@ -656,7 +878,7 @@ final class NotificationSummaries {
             } finally {
                 String finalRecap = recap;
                 boolean finalTransient = transientFailure;
-                handler.post(() -> finishRecap(target, targetBody, targetGeneration, finalRecap, finalTransient));
+                postResult(() -> finishRecap(target, targetBody, targetGeneration, finalRecap, finalTransient));
             }
         });
     }
@@ -787,15 +1009,17 @@ final class NotificationSummaries {
     private void dispatch(List<Batch> batches) {
         try {
             for (Batch batch : batches) {
+                if (disposed) return;
                 if (unsent(batch) == 0) continue;
                 attempted.put(batch.id, batch.fingerprint);
                 inFlight.add(batch.id);
-                for (Entry entry : batch.children) {
+                // Only items actually queued for classification count as submitted; older group children keep their fallback batches.
+                for (Entry entry : batch.toClassify) {
                     submittedItems.put(entry.sbn.getKey(), entry.fingerprint);
+                    classificationInFlight.add(entry.classificationToken);
                 }
-                for (Entry entry : batch.toClassify) classificationInFlight.add(entry.classificationToken);
                 boolean needsSummary = batch.summary != null && !cachedGroups.containsKey(batch.id);
-                executor.execute(() -> request(batch, needsSummary));
+                submitWork(() -> request(batch, needsSummary));
             }
         } catch (Exception e) {
             DiagnosticLog.e(TAG, "Failed to dispatch summaries", e);
@@ -833,7 +1057,7 @@ final class NotificationSummaries {
     }
 
     private void dispatchPendingClassifications() {
-        if (!configReady || reduceController == null || !reduceController.hasPendingNotifications()) return;
+        if (disposed || !configReady || reduceController == null || !reduceController.hasPendingNotifications()) return;
         ArrayList<Entry> pendingEntries = new ArrayList<>();
         ArrayList<Entry> snapshot = new ArrayList<>();
         synchronized (lock) {
@@ -895,8 +1119,9 @@ final class NotificationSummaries {
     private void submitPending(List<Entry> pendingEntries) {
         if (pendingEntries.isEmpty()) return;
 
-        executor.execute(() -> {
+        submitWork(() -> {
             for (int start = 0; start < pendingEntries.size(); start += GroupSummaryData.MAX_ITEMS) {
+                if (disposed) return;
                 int end = Math.min(start + GroupSummaryData.MAX_ITEMS, pendingEntries.size());
                 List<Entry> requested = pendingEntries.subList(start, end);
                 Bundle classification = null;
@@ -906,7 +1131,7 @@ final class NotificationSummaries {
                     DiagnosticLog.e(TAG, "Pending classification failed", t);
                 } finally {
                     Bundle finalClassification = classification;
-                    handler.post(() -> finishPendingClassification(requested, finalClassification));
+                    postResult(() -> finishPendingClassification(requested, finalClassification));
                 }
             }
         });
@@ -1008,7 +1233,7 @@ final class NotificationSummaries {
                 if (!batch.toClassify.isEmpty()) {
                     classifyTransientFailure = (classes == null);
                     Bundle finalClasses = classes;
-                    handler.post(() -> {
+                    postResult(() -> {
                         try {
                             if (finalClasses != null) applyPriorityClassification(batch.toClassify, finalClasses);
                         } finally {
@@ -1026,7 +1251,7 @@ final class NotificationSummaries {
                     && priorityEnabled && containsImportantVip(classes);
             // 对齐 iOS 语义:单条通知不摘要、原文完整显示;只有成组批次才请求组摘要。
             // 分类照常执行(单条噪音治理仍然生效),单条时 reply 为 null,finish() 只走静默路径。
-            if (needsSummary && !skipGroupSummaryForNewVip) {
+            if (!disposed && needsSummary && !skipGroupSummaryForNewVip) {
                 try {
                     Bundle input = new Bundle();
                     ArrayList<String> messages = new ArrayList<>();
@@ -1056,7 +1281,7 @@ final class NotificationSummaries {
             boolean skippedSummary = skipGroupSummaryForNewVip;
             boolean finalClassifyTransient = classifyTransientFailure;
             boolean finalSummaryTransient = summaryTransientFailure;
-            handler.post(() -> finish(batch, result, skippedSummary,
+            postResult(() -> finish(batch, result, skippedSummary,
                     finalClassifyTransient, finalSummaryTransient));
         }
     }

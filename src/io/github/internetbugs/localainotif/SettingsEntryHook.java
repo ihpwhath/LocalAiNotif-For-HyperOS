@@ -33,7 +33,6 @@ final class SettingsEntryHook {
     private static final String FALLBACK_ANCHOR_KEY = "notification_settings";
     private static final String TOP_GROUP_KEY = "localai_notif_top_group";
     private static final String ENTRY_KEY = "localai_notif_settings_entry";
-    private static final String ENTRY_TITLE = "端侧AI通知总结";
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -44,6 +43,9 @@ final class SettingsEntryHook {
 
     private static volatile boolean sHasCachedShow;
     private static volatile boolean sCachedShow = Config.DEFAULT_SHOW_IN_SYSTEM_SETTINGS;
+    private static volatile boolean sTornDown;
+    private static volatile WeakReference<Object> sLastFragment;
+    private static volatile ClassLoader sLastCl;
 
     private SettingsEntryHook() {}
 
@@ -71,8 +73,62 @@ final class SettingsEntryHook {
         }
     }
 
+    /**
+     * Hot-reload teardown: stop pending async work and detach the entry from any
+     * currently open settings screen; the next module generation re-adds it on the
+     * fragment's next onCreate/onResume.
+     */
+    static void onHotReloading() {
+        sTornDown = true;
+        EXECUTOR.shutdownNow();
+        MAIN_HANDLER.removeCallbacksAndMessages(null);
+        WeakReference<Object> ref = sLastFragment;
+        ClassLoader cl = sLastCl;
+        Object fragment = ref != null ? ref.get() : null;
+        if (fragment != null && cl != null) {
+            MAIN_HANDLER.post(() -> applyEntryState(fragment, cl, false));
+        }
+    }
+
+    /**
+     * Snapshot the open settings screen's entry state for the next module
+     * generation: the live fragment (a host-classloader object) and its last
+     * known show flag. Null when nothing is open or no config was queried yet.
+     */
+    static Object[] captureHotReloadState() {
+        Object fragment = sLastFragment != null ? sLastFragment.get() : null;
+        if (fragment == null || !sHasCachedShow) return null;
+        return new Object[]{fragment, sCachedShow};
+    }
+
+    /**
+     * Hot-reload restore: re-apply the entry to the still-open settings screen
+     * right after code replacement, instead of waiting for the fragment's
+     * next onResume.
+     */
+    static void restoreAfterHotReload(ClassLoader cl, Object fragment, boolean show) {
+        sLastFragment = new WeakReference<>(fragment);
+        sLastCl = cl;
+        sCachedShow = show;
+        sHasCachedShow = true;
+        Context rawCtx = getFragmentContext(fragment);
+        if (rawCtx != null) {
+            Context appCtx = rawCtx.getApplicationContext();
+            if (appCtx == null) appCtx = rawCtx;
+            DiagnosticLog.installDumpReceiverOnce(appCtx, "com.android.settings");
+        }
+        final WeakReference<Object> fragmentRef = new WeakReference<>(fragment);
+        MAIN_HANDLER.post(() -> {
+            Object frag = fragmentRef.get();
+            if (frag == null || !isFragmentActive(frag)) return;
+            syncEntry(frag, cl);
+        });
+    }
+
     private static void syncEntry(Object fragment, ClassLoader cl) {
         if (fragment == null) return;
+        sLastFragment = new WeakReference<>(fragment);
+        sLastCl = cl;
         if (sHasCachedShow) {
             applyEntryState(fragment, cl, sCachedShow);
         }
@@ -90,6 +146,9 @@ final class SettingsEntryHook {
             try {
                 Bundle cfg = queryCtx.getContentResolver().call(PROVIDER, "get_config", null, null);
                 if (cfg != null) {
+                    if (cfg.containsKey(Config.KEY_MODULE_LANGUAGE)) {
+                        ModuleLanguage.setHostLanguage(ModuleLanguage.fromTag(cfg.getString(Config.KEY_MODULE_LANGUAGE)));
+                    }
                     show = cfg.getBoolean(
                             Config.KEY_SHOW_IN_SYSTEM_SETTINGS,
                             Config.DEFAULT_SHOW_IN_SYSTEM_SETTINGS);
@@ -110,6 +169,7 @@ final class SettingsEntryHook {
             }
             final boolean finalShow = show;
             MAIN_HANDLER.post(() -> {
+                if (sTornDown) return;
                 Object frag = fragmentRef.get();
                 if (frag == null || !isFragmentActive(frag)) return;
                 applyEntryState(frag, cl, finalShow);
@@ -195,7 +255,9 @@ final class SettingsEntryHook {
                 targetOrder = normalizeOrdersAndComputeTarget(screen, null);
             }
 
+            String title = Messages.SETTINGS_ENTRY.get();
             if (existing != null) {
+                invokeOneArg(existing, "setTitle", CharSequence.class, title);
                 Object existingParent = invokeNoArg(existing, "getParent");
                 if (existingParent == targetContainer) {
                     invokeOneArg(existing, "setOrder", int.class, targetOrder);
@@ -225,7 +287,7 @@ final class SettingsEntryHook {
             }
 
             invokeOneArg(entry, "setKey", String.class, ENTRY_KEY);
-            invokeOneArg(entry, "setTitle", CharSequence.class, ENTRY_TITLE);
+            invokeOneArg(entry, "setTitle", CharSequence.class, title);
             invokeOneArg(entry, "setPersistent", boolean.class, Boolean.FALSE);
             invokeOneArg(entry, "setShouldDisableView", boolean.class, Boolean.TRUE);
             invokeOneArg(entry, "setIntent", Intent.class, buildLaunchIntent());

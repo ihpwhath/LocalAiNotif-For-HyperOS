@@ -17,6 +17,8 @@ final class SummaryScheduler implements AlarmManager.OnAlarmListener {
     private final Supplier<Bundle> config;
     private final IntFunction<Runnable> prepareDispatch;
     private long readySince = -1;
+    private volatile boolean disposed;
+    private boolean alarmArmed;
 
     SummaryScheduler(Context context, Handler handler, Supplier<Bundle> config,
             IntFunction<Runnable> prepareDispatch) {
@@ -28,15 +30,33 @@ final class SummaryScheduler implements AlarmManager.OnAlarmListener {
     }
 
     void refresh() {
-        handler.post(this::schedule);
+        if (!disposed) handler.post(this::schedule);
+    }
+
+    void shutdown() {
+        disposed = true;
+        cancelAlarmIfArmed();
     }
 
     @Override
     public void onAlarm() {
+        synchronized (this) {
+            alarmArmed = false;
+        }
         schedule();
     }
 
+    private synchronized void cancelAlarmIfArmed() {
+        if (!alarmArmed) return;
+        alarmArmed = false;
+        try {
+            alarms.cancel(this);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void schedule() {
+        if (disposed) return;
         Bundle settings = config.get();
         if (settings == null) settings = new Bundle();
         boolean screenOn = settings.getBoolean(Config.KEY_SUMMARIZE_SCREEN_ON,
@@ -46,9 +66,9 @@ final class SummaryScheduler implements AlarmManager.OnAlarmListener {
         long waitMillis = Math.max(0, settings.getInt(Config.KEY_WAIT_SECONDS,
                 Config.DEFAULT_WAIT_SECONDS)) * 1000L;
 
-        alarms.cancel(this);
+        cancelAlarmIfArmed();
         Runnable dispatch = prepareDispatch.apply(threshold);
-        if (dispatch == null || (!screenOn && power.isInteractive())) {
+        if (disposed || dispatch == null || (!screenOn && power.isInteractive())) {
             readySince = -1;
             return;
         }
@@ -60,8 +80,14 @@ final class SummaryScheduler implements AlarmManager.OnAlarmListener {
             readySince = -1;
             dispatch.run();
         } else {
-            alarms.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, due,
-                    "LocalAiNotif", this, handler);
+            armAlarm(due);
         }
+    }
+
+    // Serialize registration with teardown, keeping notification collection outside the lock.
+    private synchronized void armAlarm(long due) {
+        if (disposed) return;
+        alarms.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, due, "LocalAiNotif", this, handler);
+        alarmArmed = true;
     }
 }

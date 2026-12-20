@@ -99,6 +99,68 @@ final class SystemUiVolumeReduce {
         }
     }
 
+    static Object captureHotReloadState() {
+        return new Object[]{
+                hookedLoader,
+                new ArrayList<>(layouts),
+                Boolean.valueOf(reduceActive),
+                Long.valueOf(reduceDeadline),
+                Boolean.valueOf(shortcutVisible)
+        };
+    }
+
+    static void onHotReloading() {
+        ModuleMain.runOnMainSync(() -> {
+            for (WeakReference<Binding> ref : new ArrayList<>(bindings.values())) {
+                Binding binding = ref.get();
+                if (binding == null) continue;
+                try {
+                    if (binding.sparkle != null) binding.sparkle.setActive(false, false);
+                    if (binding.moonColumn != null) binding.moonColumn.setAlpha(1f);
+                    if (binding.moonSeekBar != null) binding.moonSeekBar.setEnabled(true);
+                    if (binding.row != null) {
+                        if (binding.column != null) binding.row.removeView(binding.column);
+                        if (binding.divider != null) binding.row.removeView(binding.divider);
+                    }
+                    if (binding.host != null) {
+                        ViewGroup.LayoutParams hostParams = binding.host.getLayoutParams();
+                        if (hostParams != null && binding.originalHostHeight != 0) {
+                            hostParams.height = binding.originalHostHeight;
+                            binding.host.setLayoutParams(hostParams);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            bindings.clear();
+            moonHelpers.clear();
+            reduceTimers.clear();
+            layoutStates.clear();
+            layouts.clear();
+            hookedLoader = null;
+        });
+    }
+
+    static void restoreAfterHotReload(ModuleMain module, Object state) {
+        if (!(state instanceof Object[] arr) || arr.length != 5) return;
+        if (arr[2] instanceof Boolean b) reduceActive = b;
+        if (arr[3] instanceof Long l) reduceDeadline = l;
+        if (arr[4] instanceof Boolean b) shortcutVisible = b;
+        if (arr[0] instanceof ClassLoader pluginLoader) {
+            installPluginHooks(module, pluginLoader);
+        }
+        if (arr[1] instanceof java.util.List<?> savedLayouts) {
+            for (Object item : savedLayouts) {
+                if (item instanceof View layout) {
+                    layouts.add(layout);
+                    if (shortcutVisible && hookedLoader == layout.getClass().getClassLoader()) {
+                        ModuleMain.runOnMainSync(() -> tryAttach(layout));
+                    }
+                }
+            }
+        }
+    }
+
     private static void updateVisibility(Binding binding) {
         ViewGroup.LayoutParams hostParams = binding.host.getLayoutParams();
         if (shortcutVisible) {
@@ -533,11 +595,12 @@ final class SystemUiVolumeReduce {
             binding.buttonParts = new View[]{button, label, binding.icon};
             binding.moonButtonParts = new View[]{moonColumn.findViewById(button.getId()),
                     moonColumn.findViewById(label.getId()), moonColumn.findViewById(binding.icon.getId())};
-            label.setContentDescription("减少干扰");
+            label.setContentDescription(Messages.REDUCE_INTERRUPTIONS.get());
             label.setAccessibilityDelegate(new View.AccessibilityDelegate() {
                 @Override
                 public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
                     super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.setContentDescription(Messages.REDUCE_INTERRUPTIONS.get());
                     info.setClassName(Button.class.getName());
                     info.setCheckable(true);
                     info.setChecked(reduceActive);
