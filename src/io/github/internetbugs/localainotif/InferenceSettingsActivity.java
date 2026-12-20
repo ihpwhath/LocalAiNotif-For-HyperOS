@@ -9,6 +9,7 @@ import android.os.Bundle;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.widget.LinearLayout;
+import android.widget.Toast;
 
 import java.util.Arrays;
 import java.util.List;
@@ -30,11 +31,21 @@ public final class InferenceSettingsActivity extends Activity {
     private View mMnnBackendDivider;
     private HyperSettingsUi.NavRowParts mBackendRow;
     private HyperSettingsUi.SwitchRowParts mAlwaysLoadRow;
+    private HyperSettingsUi.SwitchRowParts mOnlineApiEnabledRow;
+    private HyperSettingsUi.NavRowParts mOnlineApiUrlRow;
+    private HyperSettingsUi.NavRowParts mOnlineApiKeyRow;
+    private HyperSettingsUi.NavRowParts mOnlineApiModelRow;
+    private HyperSettingsUi.NavRowParts mOnlineApiTestRow;
 
     private boolean mMnnBackendBusy;
     private String mMnnBackend = Config.DEFAULT_INFERENCE_BACKEND;
     private boolean mBackendBusy;
     private String mInferenceEngine = Config.DEFAULT_INFERENCE_ENGINE;
+    private boolean mOnlineApiEnabled = Config.DEFAULT_ONLINE_API_ENABLED;
+    private String mOnlineApiUrl = Config.DEFAULT_ONLINE_API_URL;
+    private String mOnlineApiKey = Config.DEFAULT_ONLINE_API_KEY;
+    private String mOnlineApiModel = Config.DEFAULT_ONLINE_API_MODEL;
+    private boolean mOnlineApiTesting;
     private boolean mEngineReceiverRegistered;
     private Bundle mLastConfig;
 
@@ -60,6 +71,15 @@ public final class InferenceSettingsActivity extends Activity {
                 state.getString(Config.KEY_INFERENCE_ENGINE, Config.DEFAULT_INFERENCE_ENGINE));
         mMnnBackend = Config.sanitizeInferenceBackend(
                 state.getString(Config.KEY_INFERENCE_BACKEND, Config.DEFAULT_INFERENCE_BACKEND));
+        mOnlineApiEnabled = state.getBoolean(
+                Config.KEY_ONLINE_API_ENABLED, Config.DEFAULT_ONLINE_API_ENABLED);
+        mOnlineApiUrl = Config.sanitizeOnlineApiUrl(state.getString(
+                Config.KEY_ONLINE_API_URL, Config.DEFAULT_ONLINE_API_URL));
+        mOnlineApiKey = state.getString(
+                Config.KEY_ONLINE_API_KEY, Config.DEFAULT_ONLINE_API_KEY);
+        if (mOnlineApiKey == null) mOnlineApiKey = "";
+        mOnlineApiModel = Config.sanitizeOnlineApiModel(state.getString(
+                Config.KEY_ONLINE_API_MODEL, Config.DEFAULT_ONLINE_API_MODEL));
 
         setContentView(buildContentView(state));
     }
@@ -99,6 +119,10 @@ public final class InferenceSettingsActivity extends Activity {
         }
         outState.putString(Config.KEY_INFERENCE_ENGINE, mInferenceEngine);
         outState.putString(Config.KEY_INFERENCE_BACKEND, mMnnBackend);
+        outState.putBoolean(Config.KEY_ONLINE_API_ENABLED, mOnlineApiEnabled);
+        outState.putString(Config.KEY_ONLINE_API_URL, mOnlineApiUrl);
+        outState.putString(Config.KEY_ONLINE_API_KEY, mOnlineApiKey);
+        outState.putString(Config.KEY_ONLINE_API_MODEL, mOnlineApiModel);
     }
 
     private View buildContentView(Bundle state) {
@@ -107,7 +131,7 @@ public final class InferenceSettingsActivity extends Activity {
         HyperSettingsUi.PageShell shell = HyperSettingsUi.buildPageShell(
                 this, mPalette, pageTitle, true);
         LinearLayout content = shell.content;
-        LinearLayout card = HyperSettingsUi.createGroupCard(this, mPalette, 28);
+        LinearLayout card = HyperSettingsUi.createGroupCard(this, mPalette, 0);
 
         boolean mimoSupported = Config.supportsMimoBackend();
         mBackendRow = HyperSettingsUi.createNavRow(
@@ -159,6 +183,10 @@ public final class InferenceSettingsActivity extends Activity {
         card.addView(mAlwaysLoadRow.row);
         content.addView(card);
 
+        content.addView(HyperSettingsUi.createSmallTitle(
+                this, mPalette, "在线 API 设置", 20));
+        content.addView(buildOnlineApiCard());
+
         setMnnBackendVisual(mMnnBackend);
         setInferenceEngineVisual(mInferenceEngine);
         setAlwaysLoadVisual(initialAlwaysLoad, false);
@@ -169,7 +197,8 @@ public final class InferenceSettingsActivity extends Activity {
         HyperSettingsUi.SwitchRowParts row = mAlwaysLoadRow;
         row.row.setOnClickListener(view -> {
             if (row.isBusy() || !view.isClickable()) return;
-            if (mBackendBusy || Config.isMimoBackend(mInferenceEngine)) return;
+            if (mBackendBusy || Config.isMimoBackend(mInferenceEngine)
+                    || Config.isOnlineApiActive(mOnlineApiEnabled, mOnlineApiKey)) return;
             boolean target = !row.toggle.isChecked();
             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
             setAlwaysLoadVisual(target, true);
@@ -403,13 +432,31 @@ public final class InferenceSettingsActivity extends Activity {
         } else {
             renderMnnBackendSubtitle();
         }
+        if (mOnlineApiEnabledRow == null || !mOnlineApiEnabledRow.isBusy()) {
+            mOnlineApiEnabled = config.getBoolean(
+                    Config.KEY_ONLINE_API_ENABLED, Config.DEFAULT_ONLINE_API_ENABLED);
+        }
+        mOnlineApiUrl = Config.sanitizeOnlineApiUrl(config.getString(
+                Config.KEY_ONLINE_API_URL, Config.DEFAULT_ONLINE_API_URL));
+        mOnlineApiKey = config.getString(
+                Config.KEY_ONLINE_API_KEY, Config.DEFAULT_ONLINE_API_KEY);
+        if (mOnlineApiKey == null) mOnlineApiKey = "";
+        mOnlineApiModel = Config.sanitizeOnlineApiModel(config.getString(
+                Config.KEY_ONLINE_API_MODEL, Config.DEFAULT_ONLINE_API_MODEL));
+        renderOnlineApiRows();
+        renderAlwaysLoadSubtitle(mAlwaysLoadRow != null && mAlwaysLoadRow.toggle.isChecked());
     }
 
     private void renderAlwaysLoadSubtitle(boolean alwaysLoad) {
         if (mAlwaysLoadRow == null) return;
+        boolean onlineActive = Config.isOnlineApiActive(mOnlineApiEnabled, mOnlineApiKey);
         boolean mimo = Config.isMimoBackend(mInferenceEngine);
-        mAlwaysLoadRow.row.setClickable(!mimo && !mAlwaysLoadRow.isBusy() && !mBackendBusy);
-        mAlwaysLoadRow.row.setAlpha(mimo ? 0.62f : 1.0f);
+        mAlwaysLoadRow.row.setClickable(!onlineActive && !mimo && !mAlwaysLoadRow.isBusy() && !mBackendBusy);
+        mAlwaysLoadRow.row.setAlpha((onlineActive || mimo) ? 0.62f : 1.0f);
+        if (onlineActive) {
+            mAlwaysLoadRow.summary.setText("已启用在线 API，本地模型已释放以降低手机耗电。");
+            return;
+        }
         if (mimo) {
             mAlwaysLoadRow.summary.setText(Messages.SYSTEM_MODEL_MANAGED.get());
             return;
@@ -441,5 +488,259 @@ public final class InferenceSettingsActivity extends Activity {
             }
         }
         mAlwaysLoadRow.summary.setText(subtitle);
+    }
+
+    private LinearLayout buildOnlineApiCard() {
+        LinearLayout card = HyperSettingsUi.createGroupCard(this, mPalette, 28);
+
+        mOnlineApiEnabledRow = HyperSettingsUi.createSwitchRow(
+                this,
+                mPalette,
+                "启用在线 API",
+                "开启后使用兼容 OpenAI 格式的在线接口替代本地模型，降低手机耗电。",
+                mOnlineApiEnabled,
+                true,
+                false);
+        mOnlineApiEnabledRow.row.setOnClickListener(view -> {
+            if (mOnlineApiEnabledRow.isBusy() || !view.isClickable()) return;
+            boolean target = !mOnlineApiEnabledRow.toggle.isChecked();
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            if (target && (mOnlineApiKey == null || mOnlineApiKey.trim().isEmpty())) {
+                Toast.makeText(this, "请填写 API Key 后生效", Toast.LENGTH_SHORT).show();
+            }
+            mOnlineApiEnabled = target;
+            mOnlineApiEnabledRow.toggle.setChecked(target, true);
+            saveOnlineApiEnabled(target);
+        });
+        card.addView(mOnlineApiEnabledRow.row);
+        card.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
+
+        mOnlineApiUrlRow = HyperSettingsUi.createNavRow(
+                this,
+                mPalette,
+                "API 地址 (Endpoint)",
+                mOnlineApiUrl,
+                null,
+                false,
+                false,
+                false);
+        mOnlineApiUrlRow.row.setOnClickListener(v -> showOnlineApiUrlDialog());
+        card.addView(mOnlineApiUrlRow.row);
+        card.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
+
+        mOnlineApiKeyRow = HyperSettingsUi.createNavRow(
+                this,
+                mPalette,
+                "API Key",
+                "用于 Bearer 鉴权的密钥",
+                Config.maskApiKey(mOnlineApiKey),
+                false,
+                false,
+                false);
+        mOnlineApiKeyRow.row.setOnClickListener(v -> showOnlineApiKeyDialog());
+        card.addView(mOnlineApiKeyRow.row);
+        card.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
+
+        mOnlineApiModelRow = HyperSettingsUi.createNavRow(
+                this,
+                mPalette,
+                "模型名称 (Model)",
+                "请求使用的模型名称",
+                mOnlineApiModel,
+                false,
+                false,
+                false);
+        mOnlineApiModelRow.row.setOnClickListener(v -> showOnlineApiModelDialog());
+        card.addView(mOnlineApiModelRow.row);
+        card.addView(HyperSettingsUi.createInsetDivider(this, mPalette));
+
+        mOnlineApiTestRow = HyperSettingsUi.createNavRow(
+                this,
+                mPalette,
+                "测试连通性",
+                "发送一条简短测试请求，验证当前在线 API 配置是否可用。",
+                "测试",
+                false,
+                false,
+                true);
+        mOnlineApiTestRow.row.setOnClickListener(v -> testOnlineApiConnectivity());
+        card.addView(mOnlineApiTestRow.row);
+        return card;
+    }
+
+    private void renderOnlineApiRows() {
+        if (mOnlineApiEnabledRow != null && !mOnlineApiEnabledRow.isBusy()) {
+            mOnlineApiEnabledRow.toggle.setChecked(mOnlineApiEnabled, false);
+        }
+        if (mOnlineApiUrlRow != null) {
+            mOnlineApiUrlRow.summary.setText(mOnlineApiUrl);
+            mOnlineApiUrlRow.summary.setVisibility(View.VISIBLE);
+        }
+        if (mOnlineApiKeyRow != null) {
+            mOnlineApiKeyRow.value.setText(Config.maskApiKey(mOnlineApiKey));
+            mOnlineApiKeyRow.value.setVisibility(View.VISIBLE);
+        }
+        if (mOnlineApiModelRow != null) {
+            mOnlineApiModelRow.value.setText(mOnlineApiModel);
+            mOnlineApiModelRow.value.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void saveOnlineApiEnabled(boolean target) {
+        boolean previous = !target;
+        mOnlineApiEnabledRow.setBusy(true);
+        Bundle input = new Bundle();
+        input.putBoolean(Config.KEY_ONLINE_API_ENABLED, target);
+        HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input,
+                result -> {
+                    mOnlineApiEnabledRow.setBusy(false);
+                    applyConfigBundle(result, true);
+                },
+                () -> {
+                    mOnlineApiEnabledRow.setBusy(false);
+                    mOnlineApiEnabled = previous;
+                    if (mOnlineApiEnabledRow != null) {
+                        mOnlineApiEnabledRow.toggle.setChecked(previous, true);
+                    }
+                    renderAlwaysLoadSubtitle(mAlwaysLoadRow != null && mAlwaysLoadRow.toggle.isChecked());
+                },
+                "无法保存在线 API 开关设置");
+    }
+
+    private void showOnlineApiUrlDialog() {
+        OnlineApiDialogs.showTextInputDialog(
+                this,
+                mPalette,
+                "API 地址 (Endpoint)",
+                "请输入兼容 OpenAI 的接口地址（支持 /v1 自动补全 /chat/completions）",
+                Config.DEFAULT_ONLINE_API_URL,
+                mOnlineApiUrl,
+                false,
+                value -> {
+                    String target = Config.sanitizeOnlineApiUrl(value);
+                    String previous = mOnlineApiUrl;
+                    mOnlineApiUrl = target;
+                    renderOnlineApiRows();
+                    saveOnlineApiString(Config.KEY_ONLINE_API_URL, target,
+                            () -> {
+                                mOnlineApiUrl = previous;
+                                renderOnlineApiRows();
+                            },
+                            "无法保存 API 地址");
+                });
+    }
+
+    private void showOnlineApiKeyDialog() {
+        OnlineApiDialogs.showTextInputDialog(
+                this,
+                mPalette,
+                "API Key",
+                "请输入用于 Bearer 鉴权的 API Key（留空将自动回退本地模型）",
+                "sk-...",
+                mOnlineApiKey,
+                true,
+                value -> {
+                    String target = value == null ? "" : value.trim();
+                    String previous = mOnlineApiKey;
+                    mOnlineApiKey = target;
+                    renderOnlineApiRows();
+                    renderAlwaysLoadSubtitle(mAlwaysLoadRow != null && mAlwaysLoadRow.toggle.isChecked());
+                    saveOnlineApiString(Config.KEY_ONLINE_API_KEY, target,
+                            () -> {
+                                mOnlineApiKey = previous;
+                                renderOnlineApiRows();
+                                renderAlwaysLoadSubtitle(mAlwaysLoadRow != null && mAlwaysLoadRow.toggle.isChecked());
+                            },
+                            "无法保存 API Key");
+                });
+    }
+
+    private void showOnlineApiModelDialog() {
+        OnlineApiDialogs.showTextInputDialog(
+                this,
+                mPalette,
+                "模型名称 (Model)",
+                "请输入在线推理使用的模型名称",
+                Config.DEFAULT_ONLINE_API_MODEL,
+                mOnlineApiModel,
+                false,
+                value -> {
+                    String target = Config.sanitizeOnlineApiModel(value);
+                    String previous = mOnlineApiModel;
+                    mOnlineApiModel = target;
+                    renderOnlineApiRows();
+                    saveOnlineApiString(Config.KEY_ONLINE_API_MODEL, target,
+                            () -> {
+                                mOnlineApiModel = previous;
+                                renderOnlineApiRows();
+                            },
+                            "无法保存模型名称");
+                });
+    }
+
+    private void saveOnlineApiString(String key, String value, Runnable rollback, String errorToast) {
+        Bundle input = new Bundle();
+        input.putString(key, value);
+        HyperSettingsUi.saveConfigAsync(this, OPTION_IO, null, input,
+                result -> applyConfigBundle(result, false),
+                rollback,
+                errorToast);
+    }
+
+    private void testOnlineApiConnectivity() {
+        if (mOnlineApiTesting) return;
+        String url = Config.sanitizeOnlineApiUrl(mOnlineApiUrl);
+        String key = mOnlineApiKey == null ? "" : mOnlineApiKey.trim();
+        String model = Config.sanitizeOnlineApiModel(mOnlineApiModel);
+        if (key.isEmpty()) {
+            Toast.makeText(this, "请先填写 API Key", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        mOnlineApiTesting = true;
+        if (mOnlineApiTestRow != null) {
+            mOnlineApiTestRow.row.setClickable(false);
+            mOnlineApiTestRow.value.setText("测试中…");
+        }
+        OPTION_IO.execute(() -> {
+            long startMs = System.currentTimeMillis();
+            String reply = null;
+            String err = null;
+            try {
+                OnlineApiGenerator generator = new OnlineApiGenerator(
+                        url, key, model, OnlineApiGenerator.DEFAULT_TEMPERATURE);
+                reply = generator.generate("你是通知摘要助手。", "请只回复：OK", 32);
+            } catch (Throwable t) {
+                err = t.getMessage();
+                if (err == null || err.isEmpty()) {
+                    err = t.getClass().getSimpleName();
+                }
+            }
+            long elapsedMs = Math.max(0L, System.currentTimeMillis() - startMs);
+            String finalReply = reply;
+            String finalErr = err;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                mOnlineApiTesting = false;
+                if (mOnlineApiTestRow != null) {
+                    mOnlineApiTestRow.row.setClickable(true);
+                    mOnlineApiTestRow.value.setText("测试");
+                }
+                if (finalErr != null) {
+                    OnlineApiDialogs.showInfoDialog(
+                            this,
+                            mPalette,
+                            "连接测试失败",
+                            "耗时：" + elapsedMs + " ms\n模型：" + model + "\n错误：" + finalErr,
+                            "关闭");
+                } else {
+                    OnlineApiDialogs.showInfoDialog(
+                            this,
+                            mPalette,
+                            "连接测试成功",
+                            "耗时：" + elapsedMs + " ms\n模型：" + model + "\n返回：" + finalReply,
+                            "确定");
+                }
+            });
+        });
     }
 }

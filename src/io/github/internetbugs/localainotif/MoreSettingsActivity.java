@@ -27,6 +27,9 @@ public final class MoreSettingsActivity extends Activity {
     private boolean mGlowStyleBusy;
     private String mInferenceEngine = Config.DEFAULT_INFERENCE_ENGINE;
     private String mGlowStyle = Config.DEFAULT_GLOW_STYLE;
+    private boolean mOnlineApiEnabled = Config.DEFAULT_ONLINE_API_ENABLED;
+    private String mOnlineApiKey = Config.DEFAULT_ONLINE_API_KEY;
+    private String mOnlineApiModel = Config.DEFAULT_ONLINE_API_MODEL;
     private Bundle mLastConfig;
 
     @Override
@@ -42,6 +45,13 @@ public final class MoreSettingsActivity extends Activity {
                 state.getString(Config.KEY_INFERENCE_ENGINE, Config.DEFAULT_INFERENCE_ENGINE));
         mGlowStyle = Config.sanitizeGlowStyle(
                 state.getString(Config.KEY_GLOW_STYLE, Config.DEFAULT_GLOW_STYLE));
+        mOnlineApiEnabled = state.getBoolean(
+                Config.KEY_ONLINE_API_ENABLED, Config.DEFAULT_ONLINE_API_ENABLED);
+        mOnlineApiKey = state.getString(
+                Config.KEY_ONLINE_API_KEY, Config.DEFAULT_ONLINE_API_KEY);
+        if (mOnlineApiKey == null) mOnlineApiKey = "";
+        mOnlineApiModel = Config.sanitizeOnlineApiModel(state.getString(
+                Config.KEY_ONLINE_API_MODEL, Config.DEFAULT_ONLINE_API_MODEL));
 
         setContentView(buildContentView());
     }
@@ -57,6 +67,9 @@ public final class MoreSettingsActivity extends Activity {
         super.onSaveInstanceState(outState);
         outState.putString(Config.KEY_INFERENCE_ENGINE, mInferenceEngine);
         outState.putString(Config.KEY_GLOW_STYLE, mGlowStyle);
+        outState.putBoolean(Config.KEY_ONLINE_API_ENABLED, mOnlineApiEnabled);
+        outState.putString(Config.KEY_ONLINE_API_KEY, mOnlineApiKey);
+        outState.putString(Config.KEY_ONLINE_API_MODEL, mOnlineApiModel);
     }
 
     private View buildContentView() {
@@ -203,6 +216,13 @@ public final class MoreSettingsActivity extends Activity {
     private void applyConfigBundle(Bundle config) {
         mLastConfig = config;
         mLanguageRow.bind(config);
+        mOnlineApiEnabled = config.getBoolean(
+                Config.KEY_ONLINE_API_ENABLED, Config.DEFAULT_ONLINE_API_ENABLED);
+        mOnlineApiKey = config.getString(
+                Config.KEY_ONLINE_API_KEY, Config.DEFAULT_ONLINE_API_KEY);
+        if (mOnlineApiKey == null) mOnlineApiKey = "";
+        mOnlineApiModel = Config.sanitizeOnlineApiModel(config.getString(
+                Config.KEY_ONLINE_API_MODEL, Config.DEFAULT_ONLINE_API_MODEL));
         setInferenceEngineVisual(config.getString(
                 Config.KEY_INFERENCE_ENGINE, mInferenceEngine));
         if (!mGlowStyleBusy) {
@@ -215,7 +235,8 @@ public final class MoreSettingsActivity extends Activity {
     private void setInferenceEngineVisual(String backend) {
         mInferenceEngine = Config.sanitizeInferenceEngine(backend);
         if (mInferenceRow != null) {
-            mInferenceRow.value.setText(inferenceEngineLabel(mInferenceEngine));
+            boolean onlineActive = Config.isOnlineApiActive(mOnlineApiEnabled, mOnlineApiKey);
+            mInferenceRow.value.setText(onlineActive ? "在线 API" : inferenceEngineLabel(mInferenceEngine));
             mInferenceRow.value.setVisibility(View.VISIBLE);
         }
     }
@@ -227,6 +248,26 @@ public final class MoreSettingsActivity extends Activity {
 
     private void renderModelEntry() {
         if (mModelRow == null) return;
+        if (Config.isOnlineApiActive(mOnlineApiEnabled, mOnlineApiKey)) {
+            mModelRow.row.setOnClickListener(null);
+            mModelRow.row.setClickable(false);
+            mModelRow.row.setFocusable(false);
+            mModelRow.chevron.setVisibility(View.GONE);
+            mModelRow.statusDot.setVisibility(View.VISIBLE);
+            mModelRow.statusDot.setColor(mPalette.statusReady);
+            mModelRow.value.setVisibility(View.VISIBLE);
+            mModelRow.value.setTextColor(mPalette.textSecondary);
+            mModelRow.value.setText("在线 API 就绪");
+            mModelRow.summary.setVisibility(View.VISIBLE);
+            mModelRow.summary.setText("当前模型：" + mOnlineApiModel + "（已跳过本地模型校验）");
+            return;
+        }
+        mModelRow.row.setOnClickListener(v ->
+                startActivity(new Intent(this, ModelDownloadActivity.class)));
+        mModelRow.row.setClickable(true);
+        mModelRow.row.setFocusable(true);
+        mModelRow.chevron.setVisibility(View.VISIBLE);
+        mModelRow.summary.setText(Messages.MODEL_MANAGEMENT_HINT.get());
         mModelRow.statusDot.setVisibility(View.VISIBLE);
         mModelRow.value.setVisibility(View.VISIBLE);
 
